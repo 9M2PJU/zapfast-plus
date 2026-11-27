@@ -1334,7 +1334,8 @@ fn tray_config(lockable: bool) -> fastframe_tray::Config {
         id: "zapfast",
         title: "ZapFast".into(),
         icon: crate::util::app_icon_rgba,
-        template_icon: Some(crate::util::tray_template_rgba),
+        // Keep the full-colour AMOLED black and red logo in the taskbar/tray.
+        template_icon: None,
         // The icon changes with the unread count, which a host that has the
         // installed icon's name would draw instead.
         themed_icon: false,
@@ -1365,16 +1366,10 @@ fn closing_keeps_running(dock: bool, tray_shown: bool, keep_running: bool) -> bo
 /// How often the panel's light or dark style is read again.
 const TRAY_COLOUR_EVERY: Duration = Duration::from_secs(3);
 
-/// The tray icon's colour on a panel that is dark or light. An unknown panel
-/// keeps the app's own full-colour icon, which reads on either; so does the
-/// macOS menu bar, where it is the template the bar recolours.
-fn tray_colour(panel_dark: Option<bool>) -> fastframe_tray::IconColour {
-    use fastframe_tray::IconColour;
-    match panel_dark {
-        Some(true) => IconColour::White,
-        Some(false) => IconColour::Black,
-        None => IconColour::Original,
-    }
+/// Keeps the tray icon in ZapFast Plus's full AMOLED black-and-red colours on
+/// every panel instead of replacing it with a flat monochrome silhouette.
+fn tray_colour(_panel_dark: Option<bool>) -> fastframe_tray::IconColour {
+    fastframe_tray::IconColour::Original
 }
 
 /// Process-level app services.
@@ -2251,11 +2246,18 @@ impl App {
                     .then(|| self.wallpaper_image.ready())
                     .flatten()
             });
+        let doodle_tint = (color == egui::Color32::BLACK && self.palette.amoled_edges()).then(|| {
+            // Keep pure AMOLED black pitch-dark instead of washing it with grey
+            // doodles: draw only a whisper-faint tint of the theme's accent.
+            let [r, g, b, _] = self.palette.accent.to_srgba_unmultiplied();
+            egui::Color32::from_rgba_unmultiplied(r, g, b, 18)
+        });
         crate::wallpaper::Look {
             color,
             // Messages draws its conversations on a plain background.
             doodles: self.settings.show_wallpaper
                 && self.palette.bubbles != crate::theme::BubbleStyle::Messages,
+            doodle_tint,
             image,
         }
     }
@@ -2428,8 +2430,8 @@ impl App {
         if level != self.tray_badge
             && let Some(tray) = &mut self.tray
         {
-            let (icon, template) = crate::util::tray_icons(count);
-            tray.set_icon(icon, Some(template));
+            let (icon, _template) = crate::util::tray_icons(count);
+            tray.set_icon(icon, None);
             self.tray_badge = level;
         }
     }
@@ -16471,11 +16473,12 @@ mod tests {
     }
 
     #[test]
-    fn the_tray_icon_is_monochrome_against_a_known_panel() {
+    fn the_tray_icon_keeps_brand_colours_on_every_panel() {
         use fastframe_tray::IconColour;
-        assert_eq!(super::tray_colour(Some(true)), IconColour::White);
-        assert_eq!(super::tray_colour(Some(false)), IconColour::Black);
+        assert_eq!(super::tray_colour(Some(true)), IconColour::Original);
+        assert_eq!(super::tray_colour(Some(false)), IconColour::Original);
         assert_eq!(super::tray_colour(None), IconColour::Original);
+        assert!(super::tray_config(false).template_icon.is_none());
     }
 
     #[test]

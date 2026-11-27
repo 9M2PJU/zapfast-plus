@@ -923,7 +923,7 @@ const BADGE_PLUS: [u8; 5] = [0b000, 0b010, 0b111, 0b010, 0b000];
 /// the panel may repaint, the digits are holes in the disc; otherwise they
 /// are white on red. `level` comes from [`tray_badge_level`].
 fn badged(mut rgba: Vec<u8>, size: usize, level: u32, template: bool) -> Vec<u8> {
-    const RED: [u8; 3] = [0xe5, 0x39, 0x35];
+    const RED: [u8; 3] = [0xf7, 0x25, 0x25];
     let radius = size as f32 * 0.3;
     let center = (size as f32 - radius, radius);
     let ring = size as f32 / 20.0;

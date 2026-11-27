@@ -404,7 +404,9 @@ fn destination_button(
         } else if hovered {
             widgets::highlight_card(ui, palette, plate, palette.surface_hover);
         }
-        let tint = if lit || hovered {
+        let tint = if lit && palette.amoled_edges() {
+            palette.accent
+        } else if lit || hovered {
             palette.text
         } else {
             palette.secondary

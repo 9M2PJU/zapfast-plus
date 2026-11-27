@@ -35,6 +35,9 @@ pub struct Look {
     pub color: Color32,
     /// Whether the doodles are drawn over the colour.
     pub doodles: bool,
+    /// Optional explicit tint for the doodles (used on pure AMOLED themes so
+    /// bright white doodles do not wash out `#000000` into grey).
+    pub doodle_tint: Option<Color32>,
     /// A decoded image of the reader's, which wins over colour and doodles.
     pub image: Option<(u64, Arc<ColorImage>)>,
 }
@@ -74,7 +77,7 @@ pub fn paint_rect(ui: &egui::Ui, rect: Rect, look: &Look) {
         return;
     }
 
-    let line = doodle_ink(look.color);
+    let line = look.doodle_tint.unwrap_or_else(|| doodle_ink(look.color));
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     let origin = pos2(0.0, 0.0);
     let first_x = origin.x + (rect.left() - origin.x).div_euclid(tile.x) * tile.x;

@@ -6226,16 +6226,17 @@ impl App {
         }
         let suppress_receipts =
             self.settings.gb.ghost_mode || self.settings.gb.hide_second_tick;
-        let send_receipts = self.account().settings.send_read_receipts
-            && !suppress_receipts
-            && !self.settings.gb.read_receipts_on_reply;
-        if self.settings.gb.read_receipts_on_reply && !suppress_receipts {
+        let receipts_allowed = self.account().settings.send_read_receipts && !suppress_receipts;
+        let send_receipts = receipts_allowed && !self.settings.gb.read_receipts_on_reply;
+        let defer_receipts = receipts_allowed && self.settings.gb.read_receipts_on_reply;
+        if defer_receipts {
             self.gb.pending_read_receipts.insert(chat.to_owned());
         }
         // Clear local unread state regardless of receipt settings.
         self.backend.send(Command::MarkRead {
             chat: chat.to_owned(),
             receipts: send_receipts,
+            defer_receipts,
         });
     }
 
@@ -6624,12 +6625,18 @@ impl App {
         }
     }
 
+    fn gb_suppresses_typing(&self) -> bool {
+        self.settings.gb.ghost_mode
+            || self.settings.gb.hide_second_tick
+            || self.settings.gb.freeze_last_seen
+    }
+
     /// Updates typing state after composer changes.
     pub fn note_keystroke(&mut self) {
         self.last_keystroke = Some(Instant::now());
         if !self.composing
             && self.account().settings.send_typing
-            && !self.settings.gb.ghost_mode
+            && !self.gb_suppresses_typing()
             && let Some(chat) = self.open_chat.clone()
         {
             self.composing = true;
@@ -6643,10 +6650,12 @@ impl App {
     fn stop_composing(&mut self, chat: &str) {
         if self.composing {
             self.composing = false;
-            self.backend.send(Command::Composing {
-                chat: chat.to_owned(),
-                composing: false,
-            });
+            if !self.gb_suppresses_typing() {
+                self.backend.send(Command::Composing {
+                    chat: chat.to_owned(),
+                    composing: false,
+                });
+            }
         }
         self.last_keystroke = None;
     }
@@ -6726,6 +6735,7 @@ impl App {
         longitude: f64,
         quoting: Option<crate::model::ReplyTarget>,
     ) {
+        self.flush_deferred_receipts(&chat);
         self.backend.send(Command::SendLocation {
             chat,
             latitude,
@@ -7001,6 +7011,9 @@ impl App {
                 }),
             }
         }
+        if !sends.is_empty() {
+            self.flush_deferred_receipts(&chat);
+        }
         for send in sends {
             let chat = chat.clone();
             let caption = caption.take();
@@ -7046,6 +7059,7 @@ impl App {
         if paths.is_empty() {
             return;
         }
+        self.flush_deferred_receipts(&chat);
         self.toast(format!(
             "Sending {} file{}…",
             paths.len(),
@@ -8698,11 +8712,19 @@ impl App {
                 self.forget_unstaged_pictures();
             }
             Action::GbSyncSettings => {
+                if self.gb_suppresses_typing() {
+                    self.composing = false;
+                    self.last_keystroke = None;
+                }
                 self.mark_settings_dirty();
                 self.sync_gb_to_workers();
             }
             Action::GbToggleGhostMode => {
                 self.settings.gb.ghost_mode = !self.settings.gb.ghost_mode;
+                if self.gb_suppresses_typing() {
+                    self.composing = false;
+                    self.last_keystroke = None;
+                }
                 self.mark_settings_dirty();
                 self.sync_gb_to_workers();
                 let msg = if self.settings.gb.ghost_mode {
@@ -8862,6 +8884,7 @@ impl App {
                     if first_view
                         && !self.settings.gb.anonymous_status_view
                         && !self.settings.gb.ghost_mode
+                        && !self.settings.gb.hide_second_tick
                     {
                         self.backend
                             .send(Command::MarkStatusViewed { id, sender });
@@ -9343,6 +9366,9 @@ impl App {
             Action::MakeSticker { send } => {
                 if let Some(draft) = self.sticker_draft.take() {
                     let chat = if send { self.open_chat.clone() } else { None };
+                    if let Some(ref target) = chat {
+                        self.flush_deferred_receipts(target);
+                    }
                     let quoting = chat.as_ref().and(self.reply_to.clone());
                     self.backend.send(Command::MakeSticker {
                         source: draft.source,
@@ -9366,6 +9392,7 @@ impl App {
             }
             Action::ShareStickerPack(dir) => {
                 if let Some(chat) = self.open_chat.clone() {
+                    self.flush_deferred_receipts(&chat);
                     self.picker = None;
                     self.toast(crate::i18n::gettext(
                         self.locale,
@@ -9428,6 +9455,7 @@ impl App {
             }
             Action::SendGif(gif) => {
                 if let Some(chat) = self.open_chat.clone() {
+                    self.flush_deferred_receipts(&chat);
                     self.toast("Sending GIF…");
                     let quoting = self.reply_to.take();
                     self.backend.send(Command::SendGif { chat, gif, quoting });
@@ -9489,6 +9517,7 @@ impl App {
                 self.reaction_target = None;
                 self.reaction_anchor = None;
                 self.return_from_reaction_picker(picker_open);
+                self.flush_deferred_receipts(&chat);
                 self.backend.send(Command::React {
                     chat,
                     message,
@@ -11532,7 +11561,8 @@ impl App {
             receipts: self.account().settings.send_read_receipts
                 && !suppress_view_once
                 && !self.settings.gb.ghost_mode
-                && !self.settings.gb.hide_second_tick,
+                && !self.settings.gb.hide_second_tick
+                && !self.settings.gb.read_receipts_on_reply,
         });
     }
 
@@ -11831,6 +11861,7 @@ impl App {
                 let Some((_, samples)) = self.unsent_voice.take() else {
                     return;
                 };
+                self.flush_deferred_receipts(&chat);
                 let quoting = self.reply_to.take();
                 self.backend.send(Command::SendVoice {
                     chat,
@@ -12826,6 +12857,8 @@ impl App {
     /// Sends deferred read receipts for `chat` once the user replies.
     pub fn flush_deferred_receipts(&mut self, chat: &str) {
         if self.gb.pending_read_receipts.remove(chat)
+            && self.settings.gb.read_receipts_on_reply
+            && self.account().settings.send_read_receipts
             && !self.settings.gb.ghost_mode
             && !self.settings.gb.hide_second_tick
         {
@@ -12836,7 +12869,7 @@ impl App {
 
     /// Evaluates auto-reply rules against a newly arrived live message.
     fn maybe_auto_reply(&mut self, chat_id: &str, message: &Message) {
-        if !self.settings.gb.auto_reply_enabled || message.from_me {
+        if !self.settings.gb.auto_reply_enabled || self.settings.gb.ghost_mode || message.from_me {
             return;
         }
         let now = crate::util::now();
@@ -26864,6 +26897,360 @@ mod tests {
         assert_eq!(app.display_name("42@lid"), "+1 555 123 4567");
         app.chats.push(Chat::new("43@lid".into(), "43".into()));
         assert_eq!(app.display_name("43@lid"), "Unknown");
+    }
+
+    #[test]
+    fn ghost_typing_suppressed_and_cleared_without_paused() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let ctx = egui::Context::default();
+        let chat = "peer@s.whatsapp.net";
+        app.open_chat = Some(chat.into());
+        app.account_mut().settings.send_typing = true;
+
+        // Baseline: typing sends Composing { composing: true }.
+        app.note_keystroke();
+        assert!(app.composing);
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Command::Composing {
+                composing: true,
+                ..
+            }
+        ));
+
+        // Toggling Ghost Mode ON clears local composing state WITHOUT emitting <paused/>.
+        app.apply(Action::GbToggleGhostMode, &ctx);
+        assert!(app.settings.gb.ghost_mode);
+        assert!(!app.composing);
+        let emitted: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        assert!(
+            !emitted
+                .iter()
+                .any(|cmd| matches!(cmd, Command::Composing { .. })),
+            "enabling ghost mode must never emit <paused/>: {emitted:?}"
+        );
+
+        // Keystrokes and stop_composing remain silent while Ghost Mode is active.
+        app.note_keystroke();
+        app.stop_composing(chat);
+        assert!(commands.try_recv().is_err());
+
+        // Same for hide_second_tick and freeze_last_seen toggled via GbSyncSettings.
+        app.apply(Action::GbToggleGhostMode, &ctx);
+        let _ = std::iter::from_fn(|| commands.try_recv().ok()).count();
+
+        for set_flag in [
+            |g: &mut crate::gb::GbSettings, v| g.hide_second_tick = v,
+            |g: &mut crate::gb::GbSettings, v| g.freeze_last_seen = v,
+        ] {
+            app.note_keystroke();
+            assert!(app.composing);
+            let _ = commands.try_recv().unwrap();
+
+            set_flag(&mut app.settings.gb, true);
+            app.apply(Action::GbSyncSettings, &ctx);
+            assert!(!app.composing);
+            let emitted: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+            assert!(
+                !emitted
+                    .iter()
+                    .any(|cmd| matches!(cmd, Command::Composing { .. })),
+                "toggling hide_second_tick/freeze_last_seen must not emit <paused/>"
+            );
+
+            app.note_keystroke();
+            app.stop_composing(chat);
+            assert!(commands.try_recv().is_err());
+
+            set_flag(&mut app.settings.gb, false);
+        }
+    }
+
+    #[test]
+    fn ghost_status_viewed_blocked_under_hide_second_tick() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let ctx = egui::Context::default();
+        app.settings.gb.anonymous_status_view = false;
+        app.settings.gb.ghost_mode = false;
+        app.settings.gb.hide_second_tick = true;
+
+        let make_status = |id: &str| crate::gb::StatusEntry {
+            id: id.into(),
+            sender: "5511999990010@s.whatsapp.net".into(),
+            sender_name: Some("Ana".into()),
+            timestamp: 100,
+            kind: crate::gb::StatusKind::Text,
+            text: Some("Oi".into()),
+            media_path: None,
+            mime: None,
+            deleted_by_sender: false,
+            viewed: false,
+        };
+        app.gb.upsert_status(make_status("st-hidden"));
+        app.gb.upsert_status(make_status("st-visible"));
+
+        app.apply(Action::GbMarkStatusViewed("st-hidden".into()), &ctx);
+        assert!(
+            app.gb
+                .statuses
+                .iter()
+                .find(|s| s.id == "st-hidden")
+                .unwrap()
+                .viewed
+        );
+        assert!(
+            commands.try_recv().is_err(),
+            "hide_second_tick must suppress Command::MarkStatusViewed"
+        );
+
+        app.settings.gb.hide_second_tick = false;
+        app.apply(Action::GbMarkStatusViewed("st-visible".into()), &ctx);
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Command::MarkStatusViewed { id, .. } if id == "st-visible"
+        ));
+    }
+
+    #[test]
+    fn ghost_read_receipts_on_reply_respects_send_read_receipts_played_and_all_reply_actions() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let ctx = egui::Context::default();
+        let chat = "peer@s.whatsapp.net";
+        app.open_chat = Some(chat.into());
+        app.chats.push(Chat::new(chat.into(), "Peer".into()));
+        app.conversations
+            .entry(chat.into())
+            .or_default()
+            .merge(vec![message(chat, "voice", 100)], false);
+
+        // 1. With send_read_receipts=false and read_receipts_on_reply=true, nothing is deferred or flushed.
+        app.settings.gb.read_receipts_on_reply = true;
+        app.account_mut().settings.send_read_receipts = false;
+        app.mark_read(chat);
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Command::MarkRead {
+                receipts: false,
+                defer_receipts: false,
+                ..
+            }
+        ));
+        assert!(app.gb.pending_read_receipts.is_empty());
+        app.apply(
+            Action::SendText {
+                chat: chat.into(),
+                text: "reply".into(),
+                quoting: None,
+            },
+            &ctx,
+        );
+        let emitted: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        assert!(
+            !emitted
+                .iter()
+                .any(|c| matches!(c, Command::FlushDeferredReceipts(_))),
+            "send_read_receipts=false must never flush deferred receipts"
+        );
+
+        // 2. With send_read_receipts=true and read_receipts_on_reply=true:
+        //    - mark_read defers receipts (defer_receipts=true, receipts=false).
+        //    - tell_played suppresses played receipts (receipts=false).
+        app.account_mut().settings.send_read_receipts = true;
+        app.mark_read(chat);
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Command::MarkRead {
+                receipts: false,
+                defer_receipts: true,
+                ..
+            }
+        ));
+        assert!(app.gb.pending_read_receipts.contains(chat));
+        app.tell_played("voice".into());
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Command::MarkPlayed {
+                receipts: false,
+                ..
+            }
+        ));
+
+        let assert_flushes = |app: &mut App,
+                              commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
+                              label: &str,
+                              trigger: Box<dyn FnOnce(&mut App, &egui::Context)>| {
+            app.gb.pending_read_receipts.insert(chat.into());
+            trigger(app, &ctx);
+            let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+            assert!(
+                sent.iter()
+                    .any(|c| matches!(c, Command::FlushDeferredReceipts(c_id) if c_id == chat)),
+                "{label}: expected Command::FlushDeferredReceipts, got {sent:?}"
+            );
+        };
+
+        // Text
+        assert_flushes(
+            &mut app,
+            &mut commands,
+            "SendText",
+            Box::new(|app, ctx| {
+                app.apply(
+                    Action::SendText {
+                        chat: chat.into(),
+                        text: "hi".into(),
+                        quoting: None,
+                    },
+                    ctx,
+                );
+            }),
+        );
+        // Sticker
+        assert_flushes(
+            &mut app,
+            &mut commands,
+            "SendSticker",
+            Box::new(|app, ctx| {
+                app.apply(Action::SendSticker(PathBuf::from("sticker.webp")), ctx);
+            }),
+        );
+        // Voice (confirmed voice path)
+        assert_flushes(
+            &mut app,
+            &mut commands,
+            "GbSendConfirmedVoice",
+            Box::new(|app, ctx| {
+                app.gb.pending_voice_confirm = Some((chat.into(), vec![0.1; 100]));
+                app.apply(Action::GbSendConfirmedVoice, ctx);
+            }),
+        );
+        // Attachment / image
+        assert_flushes(
+            &mut app,
+            &mut commands,
+            "SendPending",
+            Box::new(|app, ctx| {
+                app.stage(Pending::Picture {
+                    width: 1,
+                    height: 1,
+                    rgba: std::sync::Arc::new(vec![1, 2, 3, 4]),
+                    texture: None,
+                });
+                let account = app.account().id.clone();
+                app.apply(
+                    Action::SendPending {
+                        account,
+                        chat: chat.into(),
+                        caption: String::new(),
+                        mentions: Vec::new(),
+                    },
+                    ctx,
+                );
+            }),
+        );
+        // GIF
+        assert_flushes(
+            &mut app,
+            &mut commands,
+            "SendGif",
+            Box::new(|app, ctx| {
+                app.apply(
+                    Action::SendGif(Gif {
+                        id: "g1".into(),
+                        still: None,
+                        animated: None,
+                        animated_source: None,
+                        mp4: "https://example.invalid/g1.mp4".into(),
+                        width: 2,
+                        height: 2,
+                    }),
+                    ctx,
+                );
+            }),
+        );
+        // Location
+        assert_flushes(
+            &mut app,
+            &mut commands,
+            "SendLocation",
+            Box::new(|app, ctx| {
+                app.apply(
+                    Action::SendLocation {
+                        chat: chat.into(),
+                        latitude: -23.55,
+                        longitude: -46.63,
+                        quoting: None,
+                    },
+                    ctx,
+                );
+            }),
+        );
+        // Reaction
+        assert_flushes(
+            &mut app,
+            &mut commands,
+            "React",
+            Box::new(|app, ctx| {
+                app.apply(
+                    Action::React {
+                        chat: chat.into(),
+                        message: "voice".into(),
+                        emoji: "👍".into(),
+                    },
+                    ctx,
+                );
+            }),
+        );
+
+        // Turning send_read_receipts OFF before replying prevents flushing.
+        app.gb.pending_read_receipts.insert(chat.into());
+        app.account_mut().settings.send_read_receipts = false;
+        app.flush_deferred_receipts(chat);
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn ghost_auto_reply_suppressed_during_ghost_mode() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let chat = "peer@s.whatsapp.net";
+        app.chats.push(Chat::new(chat.into(), "Peer".into()));
+        app.settings.gb.auto_reply_enabled = true;
+        app.settings.gb.auto_reply_rules = vec![crate::gb::AutoReplyRule {
+            id: 1,
+            enabled: true,
+            keyword: String::new(),
+            reply: "Estou ocupado".into(),
+            start_hour: 0,
+            end_hour: 24,
+            allow_groups: true,
+        }];
+        let mut incoming = message(chat, "m-live", crate::util::now());
+        incoming.content = Content::text("oi");
+
+        // Ghost Mode ON -> auto-reply MUST NOT transmit.
+        app.settings.gb.ghost_mode = true;
+        app.maybe_auto_reply(chat, &incoming);
+        assert!(
+            commands.try_recv().is_err(),
+            "ghost_mode must suppress maybe_auto_reply"
+        );
+
+        // Ghost Mode OFF -> auto-reply transmits normally.
+        app.settings.gb.ghost_mode = false;
+        app.maybe_auto_reply(chat, &incoming);
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Command::SendText { chat: target, text, .. }
+                if target == chat && text == "Estou ocupado"
+        ));
     }
 }
 

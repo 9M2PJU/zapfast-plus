@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot};
@@ -36,7 +37,9 @@ use whatsapp_rust::wacore::iq::abprops;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore_binary::jid::JidExt;
 use whatsapp_rust::waproto::buffa::Message as _;
-use whatsapp_rust::{MediaRetryResult, MediaReuploadRequest};
+use whatsapp_rust::{
+    Interception, InterceptorHandle, MediaRetryResult, MediaReuploadRequest, StanzaInterceptor,
+};
 
 mod archive_chats;
 mod blocking;
@@ -1341,6 +1344,13 @@ pub async fn run(
         sticker_pace: Default::default(),
         gb: initial_gb,
         deferred_receipts: HashMap::new(),
+        suppress_call_receipts: Arc::new(AtomicBool::new(
+            initial_gb.ghost_mode || initial_gb.hide_second_tick,
+        )),
+        call_interceptor: None,
+        ghost_privacy_generation: 0,
+        ghost_privacy_in_flight: false,
+        ghost_privacy_pending: false,
         sticker_failed: HashSet::new(),
         sticker_download_failed: HashSet::new(),
         sticker_resume: false,
@@ -1565,6 +1575,34 @@ impl Worker {
                 online,
                 succeeded,
             } => self.presence_sent(generation, online, succeeded),
+            RuntimeEvent::GhostPrivacyFetched {
+                generation,
+                settings,
+            } => self.ghost_privacy_fetched(generation, settings),
+            RuntimeEvent::GhostPrivacyApplied { generation } => {
+                self.ghost_privacy_applied(generation);
+            }
+            RuntimeEvent::GhostPrivacyRestored {
+                generation,
+                restored,
+            } => self.ghost_privacy_restored(generation, restored),
+        }
+    }
+}
+
+/// Inbound stanza interceptor that suppresses `<call>` stanzas before
+/// `whatsapp-rust`'s `CallHandler` emits `<receipt><offer/></receipt>` while
+/// Ghost Mode or Hide Second Tick is active.
+struct GhostCallInterceptor {
+    suppress_calls: Arc<AtomicBool>,
+}
+
+impl StanzaInterceptor for GhostCallInterceptor {
+    fn intercept(&self, node: &whatsapp_rust::wacore_binary::node::OwnedNodeRef) -> Interception {
+        if self.suppress_calls.load(Ordering::Relaxed) && node.tag() == "call" {
+            Interception::Handled
+        } else {
+            Interception::Pass
         }
     }
 }
@@ -1599,6 +1637,18 @@ enum RuntimeEvent {
     FavoriteChatsRead { generation: u64, complete: bool },
     /// The one-time read of the phone's link preview setting finished.
     LinkPreviewsRead { generation: u64, complete: bool },
+    /// Ghost Mode account privacy fetch finished before applying server settings.
+    GhostPrivacyFetched {
+        generation: u64,
+        settings: Result<whatsapp_rust::wacore::iq::privacy::PrivacySettingsResponse, String>,
+    },
+    /// Ghost Mode server privacy apply writes finished.
+    GhostPrivacyApplied { generation: u64 },
+    /// Ghost Mode server privacy restore writes finished.
+    GhostPrivacyRestored {
+        generation: u64,
+        restored: Vec<whatsapp_rust::wacore::iq::privacy::PrivacyCategory>,
+    },
 }
 
 /// Renames an archive whose key is gone, with its SQLite side files, and
@@ -1963,6 +2013,16 @@ struct Worker {
     gb: crate::gb::GbWorkerConfig,
     /// Unread incoming message ids held back when `read_receipts_on_reply` is active.
     deferred_receipts: HashMap<ChatId, Vec<(String, String)>>,
+    /// Shared flag read by `GhostCallInterceptor` to block `<call>` offer receipts.
+    suppress_call_receipts: Arc<AtomicBool>,
+    /// Handle keeping `GhostCallInterceptor` registered for the active client.
+    call_interceptor: Option<InterceptorHandle>,
+    /// Invalidates Ghost Mode server-privacy completions from an older connection.
+    ghost_privacy_generation: u64,
+    /// Serializes Ghost Mode server privacy fetch/apply/restore tasks per account.
+    ghost_privacy_in_flight: bool,
+    /// Re-evaluates desired Ghost Mode server privacy once the in-flight task finishes.
+    ghost_privacy_pending: bool,
     /// Recent stickers whose download failed this session, not asked again.
     sticker_failed: HashSet<String>,
     /// Chat stickers whose picker download failed this session, not asked
@@ -3568,6 +3628,15 @@ impl Worker {
                     );
                     client.set_client_profile(profile).await;
                 }
+                self.suppress_call_receipts.store(
+                    self.gb.ghost_mode || self.gb.hide_second_tick,
+                    Ordering::Relaxed,
+                );
+                self.call_interceptor = Some(client.add_stanza_interceptor(Arc::new(
+                    GhostCallInterceptor {
+                        suppress_calls: Arc::clone(&self.suppress_call_receipts),
+                    },
+                )));
                 let unlinked = client.pn().is_none() && client.lid().is_none();
                 self.pairing_raw_lease = unlinked.then(|| client.acquire_raw_node_forwarding());
                 drop(client);
@@ -3621,8 +3690,22 @@ impl Worker {
         }
     }
 
+    fn gb_passive_presence(&self) -> bool {
+        self.gb.freeze_last_seen || self.gb.hide_second_tick || self.gb.ghost_mode
+    }
+
+    fn ghost_sync_active(&self) -> bool {
+        self.gb.ghost_mode && self.gb.ghost_sync_account_privacy
+    }
+
     /// Announces the current state, once the offline linger has elapsed.
     fn settle_presence(&mut self) {
+        if self.gb_passive_presence() {
+            if self.online_sent != Some(false) {
+                self.announce_presence(false);
+            }
+            return;
+        }
         if self.online_wanted || self.unavailable_due() {
             self.announce_presence(self.online_wanted);
         }
@@ -3637,16 +3720,21 @@ impl Worker {
     /// WhatsApp holds back push notifications on the phone while a linked
     /// device is available, as WhatsApp Web does while its tab has focus.
     fn announce_presence(&mut self, online: bool) {
-        let passive_only =
-            self.gb.freeze_last_seen || self.gb.hide_second_tick || self.gb.ghost_mode;
+        let passive_only = self.gb_passive_presence();
         let online = if passive_only { false } else { online };
         if passive_only && let Some(client) = &self.client {
             client.set_force_active_delivery_receipts(false);
         }
-        if self.online_sent == Some(online)
-            || self.presence_in_flight
-            || !matches!(self.status, LinkStatus::Connected)
-        {
+        if !matches!(self.status, LinkStatus::Connected) {
+            return;
+        }
+        if self.presence_in_flight {
+            if passive_only {
+                self.presence_refresh_pending = true;
+            }
+            return;
+        }
+        if self.online_sent == Some(online) {
             return;
         }
         let Some(client) = self.client.clone() else {
@@ -3854,6 +3942,10 @@ impl Worker {
     async fn stop_bot(&mut self) {
         self.blocklist.invalidate();
         self.pairing_raw_lease = None;
+        self.call_interceptor = None;
+        self.ghost_privacy_generation = self.ghost_privacy_generation.wrapping_add(1);
+        self.ghost_privacy_in_flight = false;
+        self.ghost_privacy_pending = false;
         let released = self
             .client
             .as_ref()
@@ -4104,6 +4196,228 @@ impl Worker {
                 }
             }
         });
+    }
+
+    fn load_ghost_saved_privacy(&self) -> Option<crate::gb::GhostSavedPrivacy> {
+        self.archive
+            .meta(crate::gb::GHOST_SAVED_PRIVACY_META_KEY)
+            .ok()
+            .flatten()
+            .and_then(|raw| crate::gb::GhostSavedPrivacy::from_json(&raw))
+    }
+
+    fn save_ghost_saved_privacy(&self, snapshot: &crate::gb::GhostSavedPrivacy) {
+        if let Some(json) = snapshot.to_json()
+            && let Err(error) = self
+                .archive
+                .set_meta(crate::gb::GHOST_SAVED_PRIVACY_META_KEY, &json)
+        {
+            log::warn!("ghost mode privacy snapshot not saved: {error}");
+        }
+    }
+
+    fn reset_ghost_privacy_sync(&mut self) {
+        self.ghost_privacy_generation = self.ghost_privacy_generation.wrapping_add(1);
+        self.ghost_privacy_in_flight = false;
+        self.ghost_privacy_pending = false;
+    }
+
+    /// Synchronizes WhatsApp's server-side account privacy (`last`, `online`, `readreceipts`)
+    /// with Ghost Mode. Serialized per account via `ghost_privacy_in_flight` + `ghost_privacy_pending`
+    /// so rapid toggles can never race an older apply against a newer restore.
+    fn sync_ghost_account_privacy(&mut self) {
+        if !matches!(self.status, LinkStatus::Connected) {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if self.ghost_privacy_in_flight {
+            self.ghost_privacy_pending = true;
+            return;
+        }
+        let generation = self.ghost_privacy_generation;
+        if self.ghost_sync_active() {
+            self.ghost_privacy_in_flight = true;
+            let sender = self.wa_sender.clone();
+            let shutdown = client.shutdown_signal();
+            tokio::spawn(async move {
+                let work = async move {
+                    let settings = client
+                        .fetch_privacy_settings()
+                        .await
+                        .map_err(|error| error.to_string());
+                    let _ = sender.send(RuntimeEvent::GhostPrivacyFetched {
+                        generation,
+                        settings,
+                    });
+                };
+                tokio::select! {
+                    biased;
+                    _ = whatsapp_rust::wacore::runtime::wait_for_shutdown(&shutdown) => {}
+                    _ = work => {}
+                }
+            });
+            return;
+        }
+
+        let Some(snapshot) = self.load_ghost_saved_privacy() else {
+            return;
+        };
+        let ops = snapshot.restore_ops();
+        if ops.is_empty() {
+            let _ = self
+                .archive
+                .delete_meta(crate::gb::GHOST_SAVED_PRIVACY_META_KEY);
+            return;
+        }
+        self.ghost_privacy_in_flight = true;
+        let commands = self.commands.clone();
+        let sender = self.wa_sender.clone();
+        let shutdown = client.shutdown_signal();
+        tokio::spawn(async move {
+            let work = async move {
+                let mut restored = Vec::with_capacity(ops.len());
+                for (category, value) in ops {
+                    match client.set_privacy_setting(category.clone(), value).await {
+                        Ok(_) => restored.push(category),
+                        Err(error) => {
+                            log::warn!("ghost mode privacy restore failed ({category:?}): {error}");
+                        }
+                    }
+                }
+                publish_account_privacy(&client, &commands).await;
+                let _ = sender.send(RuntimeEvent::GhostPrivacyRestored {
+                    generation,
+                    restored,
+                });
+            };
+            tokio::select! {
+                biased;
+                _ = whatsapp_rust::wacore::runtime::wait_for_shutdown(&shutdown) => {}
+                _ = work => {}
+            }
+        });
+    }
+
+    fn ghost_privacy_fetched(
+        &mut self,
+        generation: u64,
+        settings: Result<whatsapp_rust::wacore::iq::privacy::PrivacySettingsResponse, String>,
+    ) {
+        if generation != self.ghost_privacy_generation {
+            return;
+        }
+        let response = match settings {
+            Ok(response) => response,
+            Err(error) => {
+                log::debug!("ghost mode privacy fetch failed: {error}");
+                self.ghost_privacy_in_flight = false;
+                if self.ghost_privacy_pending {
+                    self.ghost_privacy_pending = false;
+                    self.sync_ghost_account_privacy();
+                }
+                return;
+            }
+        };
+        if !self.ghost_sync_active() {
+            self.ghost_privacy_in_flight = false;
+            let had_pending = std::mem::take(&mut self.ghost_privacy_pending);
+            if had_pending || self.load_ghost_saved_privacy().is_some() {
+                self.sync_ghost_account_privacy();
+            }
+            return;
+        }
+        let captured = crate::gb::GhostSavedPrivacy::from_response(&response);
+        let snapshot = match self.load_ghost_saved_privacy() {
+            Some(mut existing) => {
+                if existing.merge_missing(&captured) {
+                    self.save_ghost_saved_privacy(&existing);
+                }
+                existing
+            }
+            None => {
+                if !captured.is_empty() {
+                    self.save_ghost_saved_privacy(&captured);
+                }
+                captured
+            }
+        };
+        let ops = snapshot.apply_ops(&response);
+        if ops.is_empty() {
+            let disabled = !account_allows_receipts(&response);
+            let values = privacy::values_from_response(&response);
+            self.emit(Event::AccountPrivacy {
+                values,
+                failed: false,
+            });
+            self.emit(Event::ReceiptsPrivacy { disabled });
+            self.ghost_privacy_in_flight = false;
+            if self.ghost_privacy_pending {
+                self.ghost_privacy_pending = false;
+                self.sync_ghost_account_privacy();
+            }
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.ghost_privacy_in_flight = false;
+            return;
+        };
+        let commands = self.commands.clone();
+        let sender = self.wa_sender.clone();
+        let shutdown = client.shutdown_signal();
+        tokio::spawn(async move {
+            let work = async move {
+                for (category, value) in ops {
+                    if let Err(error) = client.set_privacy_setting(category.clone(), value).await {
+                        log::warn!("ghost mode privacy apply failed ({category:?}): {error}");
+                    }
+                }
+                publish_account_privacy(&client, &commands).await;
+                let _ = sender.send(RuntimeEvent::GhostPrivacyApplied { generation });
+            };
+            tokio::select! {
+                biased;
+                _ = whatsapp_rust::wacore::runtime::wait_for_shutdown(&shutdown) => {}
+                _ = work => {}
+            }
+        });
+    }
+
+    fn ghost_privacy_applied(&mut self, generation: u64) {
+        if generation != self.ghost_privacy_generation {
+            return;
+        }
+        self.ghost_privacy_in_flight = false;
+        if self.ghost_privacy_pending {
+            self.ghost_privacy_pending = false;
+            self.sync_ghost_account_privacy();
+        }
+    }
+
+    fn ghost_privacy_restored(
+        &mut self,
+        generation: u64,
+        restored: Vec<whatsapp_rust::wacore::iq::privacy::PrivacyCategory>,
+    ) {
+        if generation != self.ghost_privacy_generation {
+            return;
+        }
+        self.ghost_privacy_in_flight = false;
+        if let Some(mut snapshot) = self.load_ghost_saved_privacy() {
+            snapshot.clear_restored(&restored);
+            if snapshot.restore_ops().is_empty() {
+                let _ = self
+                    .archive
+                    .delete_meta(crate::gb::GHOST_SAVED_PRIVACY_META_KEY);
+            } else {
+                self.save_ghost_saved_privacy(&snapshot);
+            }
+        }
+        if self.ghost_privacy_pending {
+            self.ghost_privacy_pending = false;
+            self.sync_ghost_account_privacy();
+        }
     }
 
     // --- names -----------------------------------------------------------
@@ -4604,6 +4918,8 @@ impl Worker {
                     self.presence_in_flight = false;
                     self.presence_refresh_pending = false;
                     self.announce_presence(self.online_wanted);
+                    self.reset_ghost_privacy_sync();
+                    self.sync_ghost_account_privacy();
                     spawn_pin_limit_check(&client, self.events.clone(), self.waker.clone());
                     spawn_calling_gate_log(&client);
                     let channels = self.commands.clone();
@@ -4690,6 +5006,7 @@ impl Worker {
                 }
             }
             E::Disconnected(disconnected) => {
+                self.reset_ghost_privacy_sync();
                 if matches!(self.status, LinkStatus::Connected | LinkStatus::Connecting) {
                     self.set_status(LinkStatus::Disconnected {
                         reason: disconnected.reason.to_string(),
@@ -4697,6 +5014,7 @@ impl Worker {
                 }
             }
             E::LoggedOut(info) => {
+                self.reset_ghost_privacy_sync();
                 let (tag, code, conflict) = logged_out_log_fields(info);
                 log::warn!(
                     "link: logged out detail (on_connect={}, reason={:?}, tag={}, code={}, conflict={})",
@@ -8075,6 +8393,9 @@ impl Worker {
                 }
             }
             Command::Composing { chat, composing } => {
+                if self.gb_passive_presence() {
+                    return;
+                }
                 let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&chat)) else {
                     return;
                 };
@@ -8089,7 +8410,11 @@ impl Worker {
                     }
                 });
             }
-            Command::MarkRead { chat, receipts } => self.mark_read(chat, receipts),
+            Command::MarkRead {
+                chat,
+                receipts,
+                defer_receipts,
+            } => self.mark_read_with_defer(chat, receipts, defer_receipts),
             Command::MarkUnread(chat) => match self.archive.mark_unread(&chat) {
                 Ok(marked) => {
                     self.emit_chat(&chat);
@@ -9035,6 +9360,7 @@ impl Worker {
                     && !suppress_view_once
                     && !self.gb.ghost_mode
                     && !self.gb.hide_second_tick
+                    && !self.gb.read_receipts_on_reply
                 {
                     self.mark_played(chat, message, sender);
                 }
@@ -9222,13 +9548,17 @@ impl Worker {
                 });
             }
             Command::SetGbConfig(cfg) => {
-                let prev_passive =
-                    self.gb.freeze_last_seen || self.gb.hide_second_tick || self.gb.ghost_mode;
+                let prev_passive = self.gb_passive_presence();
+                let prev_ghost_sync = self.ghost_sync_active();
                 let prev_preserve_view_once = self.gb.preserve_view_once;
                 let prev_android_pairing = self.gb.view_once_android_pairing;
                 let prev_android_business = self.gb.view_once_android_business;
                 let prev_pairing_profile = self.gb.view_once_pairing_profile;
                 self.gb = cfg;
+                self.suppress_call_receipts.store(
+                    self.gb.ghost_mode || self.gb.hide_second_tick,
+                    Ordering::Relaxed,
+                );
                 if !prev_preserve_view_once && self.gb.preserve_view_once {
                     self.upgrade_archived_view_once();
                 }
@@ -9251,15 +9581,22 @@ impl Worker {
                     self.stop_bot().await;
                     self.start_bot().await;
                 }
-                let now_passive =
-                    self.gb.freeze_last_seen || self.gb.hide_second_tick || self.gb.ghost_mode;
+                let now_passive = self.gb_passive_presence();
                 if now_passive {
                     if let Some(client) = &self.client {
                         client.set_force_active_delivery_receipts(false);
                     }
-                    self.announce_presence(false);
+                    if self.presence_in_flight {
+                        self.presence_refresh_pending = true;
+                    } else {
+                        self.announce_presence(false);
+                    }
                 } else if prev_passive && self.online_wanted {
                     self.announce_presence(true);
+                }
+                let now_ghost_sync = self.ghost_sync_active();
+                if prev_ghost_sync != now_ghost_sync {
+                    self.sync_ghost_account_privacy();
                 }
             }
             Command::FlushDeferredReceipts(chat) => {
@@ -9267,11 +9604,16 @@ impl Worker {
                     && !self.gb.hide_second_tick
                     && let Some(ids) = self.deferred_receipts.remove(&chat)
                 {
+                    let _ = self.archive.queue_read_sync(&chat);
+                    self.pump_read_sync();
                     self.send_read_receipts(chat, ids);
                 }
             }
             Command::MarkStatusViewed { id, sender } => {
-                if self.gb.anonymous_status_view || self.gb.ghost_mode {
+                if self.gb.anonymous_status_view
+                    || self.gb.ghost_mode
+                    || self.gb.hide_second_tick
+                {
                     return;
                 }
                 let Some(client) = self.client.clone() else {
@@ -10821,7 +11163,12 @@ impl Worker {
         Some((id, message, expiration))
     }
 
+    #[cfg(test)]
     fn mark_read(&mut self, chat: ChatId, receipts: bool) {
+        self.mark_read_with_defer(chat, receipts, false);
+    }
+
+    fn mark_read_with_defer(&mut self, chat: ChatId, receipts: bool, defer_receipts: bool) {
         let Ok(Some(row)) = self.archive.chat(&chat) else {
             return;
         };
@@ -10831,7 +11178,8 @@ impl Worker {
                 .unread_incoming(&chat, row.unread)
                 .unwrap_or_default()
         } else {
-            if self.gb.read_receipts_on_reply
+            if defer_receipts
+                && self.gb.read_receipts_on_reply
                 && !self.gb.ghost_mode
                 && !self.gb.hide_second_tick
                 && row.unread > 0
@@ -10856,13 +11204,21 @@ impl Worker {
         if row.unread == 0 && !row.marked_unread {
             return;
         }
-        let _ = self.archive.queue_read_sync(&chat);
-        self.pump_read_sync();
+        let suppress_read_sync =
+            self.gb.ghost_mode || self.gb.hide_second_tick || self.gb.read_receipts_on_reply;
+        if !suppress_read_sync {
+            let _ = self.archive.queue_read_sync(&chat);
+            self.pump_read_sync();
+        }
         self.send_read_receipts(chat, ids);
     }
 
     fn pump_read_sync(&mut self) {
-        if !matches!(self.status, LinkStatus::Connected) || !self.read_sync.ready(Instant::now()) {
+        if self.gb.ghost_mode
+            || self.gb.hide_second_tick
+            || !matches!(self.status, LinkStatus::Connected)
+            || !self.read_sync.ready(Instant::now())
+        {
             return;
         }
         let Some(client) = self.client.clone() else {
@@ -11011,6 +11367,7 @@ impl Worker {
             self.request_group_info(&chat, false);
         }
         if before.is_none()
+            && !self.gb_passive_presence()
             && ChatKind::from_id(&chat) == ChatKind::Direct
             && chat != self.me()
             && self.presence_subscribed.insert(chat.clone())
@@ -22304,6 +22661,11 @@ mod receipt_tests {
             sticker_pace: Default::default(),
             gb: crate::gb::GbWorkerConfig::default(),
             deferred_receipts: HashMap::new(),
+            suppress_call_receipts: Arc::new(AtomicBool::new(false)),
+            call_interceptor: None,
+            ghost_privacy_generation: 0,
+            ghost_privacy_in_flight: false,
+            ghost_privacy_pending: false,
             sticker_failed: HashSet::new(),
             sticker_download_failed: HashSet::new(),
             sticker_resume: false,
@@ -29813,5 +30175,576 @@ mod lottie_sticker_tests {
             classify(&message),
             Some(Content::Sticker { media, animated: false }) if media.mime == "image/webp"
         ));
+    }
+}
+
+#[cfg(test)]
+mod ghost_mode_tests {
+    use super::*;
+    use whatsapp_rust::wacore::iq::privacy::{
+        PrivacyCategory, PrivacySetting, PrivacySettingsResponse, PrivacyValue,
+    };
+    use whatsapp_rust::wacore_binary::builder::NodeBuilder;
+    use whatsapp_rust::wacore_binary::node::OwnedNodeRef;
+
+    fn owned_node(tag: &'static str) -> OwnedNodeRef {
+        let node = NodeBuilder::new(tag).build();
+        let bytes = whatsapp_rust::wacore_binary::marshal(&node).expect("marshal node");
+        // Strip the leading framing flags byte added by `marshal` (`0x00` uncompressed).
+        OwnedNodeRef::new(bytes[1..].to_vec()).expect("decode OwnedNodeRef")
+    }
+
+    fn incoming_msg(chat: &str, id: &str, ts: i64) -> Message {
+        Message {
+            id: id.into(),
+            chat: chat.into(),
+            sender: chat.into(),
+            sender_name: Some("Peer".into()),
+            from_me: false,
+            timestamp: ts,
+            content: Content::text("hello"),
+            status: Delivery::Sent,
+            quoted: None,
+            reactions: Vec::new(),
+            edited: false,
+            mentions: Vec::new(),
+            forwarded: false,
+            history_order: None,
+            delivered_at: None,
+            read_at: None,
+            thumbnail: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn ghost_call_interceptor_blocks_calls_when_active_and_passes_otherwise() {
+        let flag = Arc::new(AtomicBool::new(true));
+        let interceptor = GhostCallInterceptor {
+            suppress_calls: Arc::clone(&flag),
+        };
+        let call_node = owned_node("call");
+        let msg_node = owned_node("message");
+
+        assert_eq!(interceptor.intercept(&call_node), Interception::Handled);
+        assert_eq!(interceptor.intercept(&msg_node), Interception::Pass);
+
+        flag.store(false, Ordering::Relaxed);
+        assert_eq!(interceptor.intercept(&call_node), Interception::Pass);
+        assert_eq!(interceptor.intercept(&msg_node), Interception::Pass);
+
+        // Verify Command::SetGbConfig keeps Worker::suppress_call_receipts synced.
+        let (mut worker, _events, _inbox, _wa) = receipt_tests::worker();
+        assert!(!worker.suppress_call_receipts.load(Ordering::Relaxed));
+
+        let mut cfg = crate::gb::GbWorkerConfig::default();
+        cfg.hide_second_tick = true;
+        worker.handle_command(Command::SetGbConfig(cfg)).await;
+        assert!(worker.suppress_call_receipts.load(Ordering::Relaxed));
+
+        cfg.hide_second_tick = false;
+        cfg.ghost_mode = true;
+        worker.handle_command(Command::SetGbConfig(cfg)).await;
+        assert!(worker.suppress_call_receipts.load(Ordering::Relaxed));
+
+        cfg.ghost_mode = false;
+        worker.handle_command(Command::SetGbConfig(cfg)).await;
+        assert!(!worker.suppress_call_receipts.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn mark_read_skips_read_sync_in_ghost_hide_second_tick_and_read_on_reply() {
+        const CHAT: &str = "5511999990001@s.whatsapp.net";
+        for (name, cfg) in [
+            ("ghost_mode", {
+                let mut c = crate::gb::GbWorkerConfig::default();
+                c.ghost_mode = true;
+                c
+            }),
+            ("hide_second_tick", {
+                let mut c = crate::gb::GbWorkerConfig::default();
+                c.hide_second_tick = true;
+                c
+            }),
+            ("read_receipts_on_reply", {
+                let mut c = crate::gb::GbWorkerConfig::default();
+                c.read_receipts_on_reply = true;
+                c
+            }),
+        ] {
+            let (mut worker, _events, _inbox, _wa) = receipt_tests::worker();
+            worker.gb = cfg;
+            worker.store_message(incoming_msg(CHAT, "m1", 100), None, None);
+            worker
+                .handle_command(Command::MarkRead {
+                    chat: CHAT.into(),
+                    receipts: false,
+                    defer_receipts: cfg.read_receipts_on_reply,
+                })
+                .await;
+            assert_eq!(
+                worker.archive.chat(CHAT).unwrap().unwrap().unread,
+                0,
+                "{name}: local unread badge still clears"
+            );
+            assert!(
+                worker.archive.pending_reads().unwrap().is_empty(),
+                "{name}: mark_read must NOT queue markChatAsRead app-state sync"
+            );
+            // Pre-existing queued read sync must also stay blocked while ghost_mode or hide_second_tick is on.
+            if cfg.ghost_mode || cfg.hide_second_tick {
+                worker.archive.queue_read_sync(CHAT).unwrap();
+                worker.pump_read_sync();
+                assert!(
+                    worker.read_sync.ready(Instant::now()),
+                    "{name}: pump_read_sync must not start while active"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn presence_in_flight_race_flushes_unavailable_without_linger() {
+        let (mut worker, _events, _inbox, mut wa_events) = receipt_tests::worker();
+        let directory = tempfile::tempdir().unwrap();
+        let store = whatsapp_rust::store::SqliteStore::open(
+            directory.path().join("session.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let bot = host_owned_presence(Bot::builder().with_backend(store))
+            .build()
+            .await
+            .unwrap();
+        let client = bot.client();
+        client
+            .persistence_manager()
+            .process_command(whatsapp_rust::store::commands::DeviceCommand::SetPushName(
+                "ZapFast".to_owned(),
+            ))
+            .await;
+        worker.client = Some(client);
+        worker.online_wanted = true;
+        worker.online_sent = Some(false);
+        worker.announce_presence(true);
+        assert!(worker.presence_in_flight);
+
+        // Simulate window losing focus (within PRESENCE_LINGER) and Ghost Mode enabling
+        // while `set_available()` is still in flight.
+        worker.online_wanted = false;
+        worker.online_changed = Instant::now();
+        let mut cfg = crate::gb::GbWorkerConfig::default();
+        cfg.ghost_mode = true;
+        worker.handle_command(Command::SetGbConfig(cfg)).await;
+        assert!(
+            worker.presence_refresh_pending,
+            "toggling passive mode while presence is in flight must flag an immediate refresh"
+        );
+
+        async fn next_presence(
+            wa_events: &mut mpsc::UnboundedReceiver<RuntimeEvent>,
+        ) -> (u64, bool) {
+            loop {
+                match tokio::time::timeout(Duration::from_secs(1), wa_events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                {
+                    RuntimeEvent::PresenceSent {
+                        generation, online, ..
+                    } => return (generation, online),
+                    RuntimeEvent::GhostPrivacyFetched { .. } => continue,
+                    other => panic!(
+                        "unexpected runtime event: {:?}",
+                        std::mem::discriminant(&other)
+                    ),
+                }
+            }
+        }
+
+        let (generation, online) = next_presence(&mut wa_events).await;
+        assert!(online);
+
+        // Even if the in-flight `set_available()` succeeded, `presence_sent` MUST immediately
+        // spawn `set_unavailable()` without waiting for PRESENCE_LINGER.
+        worker.presence_sent(generation, true, true);
+        assert!(
+            worker.presence_in_flight,
+            "must immediately flush unavailable with zero PRESENCE_LINGER delay"
+        );
+        assert!(!worker.presence_refresh_pending);
+
+        let (_generation, online) = next_presence(&mut wa_events).await;
+        assert!(!online, "follow-up presence announcement must be unavailable");
+    }
+
+    #[test]
+    fn load_chat_skips_presence_subscribe_in_passive_gb_modes() {
+        const CHAT: &str = "5511999990002@s.whatsapp.net";
+        let (mut worker, _events, _inbox, _wa) = receipt_tests::worker();
+        worker.store_message(incoming_msg(CHAT, "m1", 100), None, None);
+
+        for (ghost, freeze, hide) in [(true, false, false), (false, true, false), (false, false, true)] {
+            worker.gb.ghost_mode = ghost;
+            worker.gb.freeze_last_seen = freeze;
+            worker.gb.hide_second_tick = hide;
+            worker.load_chat(CHAT.into(), None);
+            assert!(
+                !worker.presence_subscribed.contains(CHAT),
+                "must not subscribe to presence when ghost={ghost} freeze={freeze} hide={hide}"
+            );
+        }
+
+        // Once passive flags are all off, opening the chat registers presence subscription.
+        worker.gb.ghost_mode = false;
+        worker.gb.freeze_last_seen = false;
+        worker.gb.hide_second_tick = false;
+        worker.load_chat(CHAT.into(), None);
+        assert!(worker.presence_subscribed.contains(CHAT));
+    }
+
+    #[tokio::test]
+    async fn worker_guards_deferred_receipts_composing_status_and_played() {
+        const CHAT: &str = "5511999990003@s.whatsapp.net";
+        let (mut worker, _events, _inbox, _wa) = receipt_tests::worker();
+        worker.gb.read_receipts_on_reply = true;
+        worker.store_message(incoming_msg(CHAT, "m1", 100), None, None);
+
+        // When App passes defer_receipts=false (e.g. AccountSettings::send_read_receipts=false),
+        // worker MUST NOT queue deferred_receipts even when read_receipts_on_reply is true.
+        worker
+            .handle_command(Command::MarkRead {
+                chat: CHAT.into(),
+                receipts: false,
+                defer_receipts: false,
+            })
+            .await;
+        assert!(worker.deferred_receipts.is_empty());
+
+        // When defer_receipts=true, unread ids ARE deferred until reply flush.
+        worker.store_message(incoming_msg(CHAT, "m2", 200), None, None);
+        worker
+            .handle_command(Command::MarkRead {
+                chat: CHAT.into(),
+                receipts: false,
+                defer_receipts: true,
+            })
+            .await;
+        assert_eq!(
+            worker.deferred_receipts.get(CHAT).map(Vec::len),
+            Some(1)
+        );
+
+        // FlushDeferredReceipts queues read sync and clears deferred receipts when allowed.
+        worker
+            .handle_command(Command::FlushDeferredReceipts(CHAT.into()))
+            .await;
+        assert!(worker.deferred_receipts.is_empty());
+        assert_eq!(
+            worker.archive.pending_reads().unwrap(),
+            vec![(CHAT.into(), 200)]
+        );
+
+        // Command::MarkPlayed still stores local played state while suppressing outgoing receipt
+        // under read_receipts_on_reply, hide_second_tick, and ghost_mode.
+        worker
+            .handle_command(Command::MarkPlayed {
+                chat: CHAT.into(),
+                message: "m2".into(),
+                sender: CHAT.into(),
+                receipts: true,
+            })
+            .await;
+        assert_eq!(
+            worker.archive.message(CHAT, "m2").unwrap().unwrap().status,
+            Delivery::Played
+        );
+
+        // Command::Composing and Command::MarkStatusViewed return early cleanly under hide_second_tick.
+        worker.gb.anonymous_status_view = false;
+        worker.gb.ghost_mode = false;
+        worker.gb.hide_second_tick = true;
+        assert!(worker.gb_passive_presence());
+        worker
+            .handle_command(Command::Composing {
+                chat: CHAT.into(),
+                composing: true,
+            })
+            .await;
+        worker
+            .handle_command(Command::MarkStatusViewed {
+                id: "st-1".into(),
+                sender: CHAT.into(),
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn call_signaling_skips_auto_reject_in_ghost_and_hide_second_tick() {
+        use whatsapp_rust::wacore::types::call::{CallAction, IncomingCall};
+        let (mut worker, _events, _inbox, _wa) = receipt_tests::worker();
+        let non_direct = IncomingCall::builder()
+            .from("status@broadcast".parse().unwrap())
+            .stanza_id("stanza-1".to_owned())
+            .offline(false)
+            .action(CallAction::Offer {
+                call_id: "call-1".to_owned(),
+                call_creator: "5511999990004@s.whatsapp.net".parse().unwrap(),
+                caller_pn: None,
+                caller_country_code: None,
+                device_class: None,
+                joinable: false,
+                is_video: false,
+                audio: Vec::new(),
+                group_jid: None,
+            })
+            .build();
+
+        worker.gb.ghost_mode = true;
+        worker.call_signaling(&non_direct).await;
+        assert!(worker.call.is_none());
+
+        worker.gb.ghost_mode = false;
+        worker.gb.hide_second_tick = true;
+        worker.call_signaling(&non_direct).await;
+        assert!(worker.call.is_none());
+    }
+
+    #[test]
+    fn ghost_privacy_sync_state_machine_handles_blacklist_partial_restore_and_multi_account() {
+        let (mut account_personal, _ev1, _cmd1, _wa1) = receipt_tests::worker();
+        let (mut account_business, _ev2, _cmd2, _wa2) = receipt_tests::worker();
+
+        account_personal.gb.ghost_mode = true;
+        account_personal.gb.ghost_sync_account_privacy = true;
+        account_personal.ghost_privacy_in_flight = true;
+
+        // 1. Fetch response with Last=ContactBlacklist saves online+read_receipts and leaves last=None.
+        let blacklist_resp = PrivacySettingsResponse {
+            settings: vec![
+                PrivacySetting {
+                    category: PrivacyCategory::Last,
+                    value: PrivacyValue::ContactBlacklist,
+                },
+                PrivacySetting {
+                    category: PrivacyCategory::Online,
+                    value: PrivacyValue::MatchLastSeen,
+                },
+                PrivacySetting {
+                    category: PrivacyCategory::ReadReceipts,
+                    value: PrivacyValue::None,
+                },
+            ],
+        };
+        let generation = account_personal.ghost_privacy_generation;
+        account_personal.ghost_privacy_fetched(generation, Ok(blacklist_resp));
+        assert!(!account_personal.ghost_privacy_in_flight);
+        let saved = account_personal.load_ghost_saved_privacy().unwrap();
+        assert_eq!(saved.last, None, "ContactBlacklist must stay untouched");
+        assert_eq!(saved.online.as_deref(), Some("match_last_seen"));
+        assert_eq!(saved.read_receipts.as_deref(), Some("none"));
+
+        // 2. Multi-account isolation: business archive has no snapshot from personal account.
+        assert!(account_business.load_ghost_saved_privacy().is_none());
+
+        // 3. Re-fetching while a snapshot exists preserves ContactBlacklist and existing Some(...) values.
+        let reconnect_resp = PrivacySettingsResponse {
+            settings: vec![
+                PrivacySetting {
+                    category: PrivacyCategory::Last,
+                    value: PrivacyValue::ContactBlacklist,
+                },
+                PrivacySetting {
+                    category: PrivacyCategory::Online,
+                    value: PrivacyValue::MatchLastSeen,
+                },
+                PrivacySetting {
+                    category: PrivacyCategory::ReadReceipts,
+                    value: PrivacyValue::None,
+                },
+            ],
+        };
+        account_personal.ghost_privacy_in_flight = true;
+        account_personal.ghost_privacy_fetched(generation, Ok(reconnect_resp));
+        assert_eq!(account_personal.load_ghost_saved_privacy().unwrap(), saved);
+
+        // 4. Stale generation completions are ignored.
+        account_personal.ghost_privacy_in_flight = true;
+        account_personal.ghost_privacy_restored(
+            generation.wrapping_add(99),
+            vec![PrivacyCategory::Online, PrivacyCategory::ReadReceipts],
+        );
+        assert!(account_personal.ghost_privacy_in_flight);
+        assert_eq!(account_personal.load_ghost_saved_privacy().unwrap(), saved);
+
+        // 5. Partial restore keeps only un-restored fields in archive meta for retry on reconnect.
+        account_personal.gb.ghost_mode = false;
+        account_personal.ghost_privacy_restored(generation, vec![PrivacyCategory::Online]);
+        assert!(!account_personal.ghost_privacy_in_flight);
+        let remaining = account_personal.load_ghost_saved_privacy().unwrap();
+        assert_eq!(remaining.online, None);
+        assert_eq!(remaining.read_receipts.as_deref(), Some("none"));
+
+        // 6. Completing the remaining field deletes the metadata key completely.
+        account_personal.ghost_privacy_in_flight = true;
+        account_personal.ghost_privacy_restored(generation, vec![PrivacyCategory::ReadReceipts]);
+        assert!(account_personal.load_ghost_saved_privacy().is_none());
+        assert_eq!(
+            account_personal
+                .archive
+                .meta(crate::gb::GHOST_SAVED_PRIVACY_META_KEY)
+                .unwrap(),
+            None
+        );
+
+        // 7. Rapid toggle OFF while fetch is in flight saves nothing and leaves archive clean.
+        account_business.gb.ghost_mode = false;
+        account_business.ghost_privacy_in_flight = true;
+        let biz_gen = account_business.ghost_privacy_generation;
+        account_business.ghost_privacy_fetched(
+            biz_gen,
+            Ok(PrivacySettingsResponse {
+                settings: vec![PrivacySetting {
+                    category: PrivacyCategory::Last,
+                    value: PrivacyValue::All,
+                }],
+            }),
+        );
+        assert!(!account_business.ghost_privacy_in_flight);
+        assert!(account_business.load_ghost_saved_privacy().is_none());
+    }
+
+    #[test]
+    fn ghost_privacy_partial_restore_then_reenable_recaptures_and_reapplies_safely() {
+        let (mut worker, _events, _cmd, _wa) = receipt_tests::worker();
+        let generation = worker.ghost_privacy_generation;
+
+        // Case A: Online & ReadReceipts succeeded during partial restore, leaving {last: Some("contacts"), online: None, read_receipts: None}.
+        worker.save_ghost_saved_privacy(&crate::gb::GhostSavedPrivacy {
+            last: Some("contacts".into()),
+            online: None,
+            read_receipts: None,
+        });
+        worker.gb.ghost_mode = true;
+        worker.gb.ghost_sync_account_privacy = true;
+        worker.ghost_privacy_in_flight = true;
+
+        let after_partial_online_rr = PrivacySettingsResponse {
+            settings: vec![
+                PrivacySetting {
+                    category: PrivacyCategory::Last,
+                    value: PrivacyValue::None,
+                },
+                PrivacySetting {
+                    category: PrivacyCategory::Online,
+                    value: PrivacyValue::All,
+                },
+                PrivacySetting {
+                    category: PrivacyCategory::ReadReceipts,
+                    value: PrivacyValue::All,
+                },
+            ],
+        };
+        worker.ghost_privacy_fetched(generation, Ok(after_partial_online_rr.clone()));
+        let merged = worker.load_ghost_saved_privacy().unwrap();
+        assert_eq!(
+            merged.last.as_deref(),
+            Some("contacts"),
+            "existing saved Last must NOT be overwritten by Ghost value None"
+        );
+        assert_eq!(
+            merged.online.as_deref(),
+            Some("all"),
+            "restored Online must be recaptured before re-applying"
+        );
+        assert_eq!(
+            merged.read_receipts.as_deref(),
+            Some("all"),
+            "restored ReadReceipts must be recaptured before re-applying"
+        );
+        assert_eq!(
+            merged.apply_ops(&after_partial_online_rr),
+            vec![
+                (PrivacyCategory::Online, PrivacyValue::MatchLastSeen),
+                (PrivacyCategory::ReadReceipts, PrivacyValue::None),
+            ]
+        );
+        assert_eq!(
+            merged.restore_ops(),
+            vec![
+                (PrivacyCategory::Last, PrivacyValue::Contacts),
+                (PrivacyCategory::Online, PrivacyValue::All),
+                (PrivacyCategory::ReadReceipts, PrivacyValue::All),
+            ]
+        );
+
+        // Case B: Last succeeded during partial restore, leaving {last: None, online: Some("all"), read_receipts: Some("all")}.
+        worker.save_ghost_saved_privacy(&crate::gb::GhostSavedPrivacy {
+            last: None,
+            online: Some("all".into()),
+            read_receipts: Some("all".into()),
+        });
+        worker.ghost_privacy_in_flight = true;
+        let after_partial_last = PrivacySettingsResponse {
+            settings: vec![
+                PrivacySetting {
+                    category: PrivacyCategory::Last,
+                    value: PrivacyValue::All,
+                },
+                PrivacySetting {
+                    category: PrivacyCategory::Online,
+                    value: PrivacyValue::MatchLastSeen,
+                },
+                PrivacySetting {
+                    category: PrivacyCategory::ReadReceipts,
+                    value: PrivacyValue::None,
+                },
+            ],
+        };
+        worker.ghost_privacy_fetched(generation, Ok(after_partial_last.clone()));
+        let merged_last = worker.load_ghost_saved_privacy().unwrap();
+        assert_eq!(merged_last.last.as_deref(), Some("all"));
+        assert_eq!(merged_last.online.as_deref(), Some("all"));
+        assert_eq!(merged_last.read_receipts.as_deref(), Some("all"));
+        assert_eq!(
+            merged_last.apply_ops(&after_partial_last),
+            vec![(PrivacyCategory::Last, PrivacyValue::None)],
+            "re-enabling Ghost Mode after Last was restored must re-apply Last=None"
+        );
+
+        // Case C: ContactBlacklist stays protected even after partial restore of Online/ReadReceipts.
+        worker.save_ghost_saved_privacy(&crate::gb::GhostSavedPrivacy {
+            last: None,
+            online: None,
+            read_receipts: Some("all".into()),
+        });
+        worker.ghost_privacy_in_flight = true;
+        let blacklist_resp = PrivacySettingsResponse {
+            settings: vec![
+                PrivacySetting {
+                    category: PrivacyCategory::Last,
+                    value: PrivacyValue::ContactBlacklist,
+                },
+                PrivacySetting {
+                    category: PrivacyCategory::Online,
+                    value: PrivacyValue::All,
+                },
+                PrivacySetting {
+                    category: PrivacyCategory::ReadReceipts,
+                    value: PrivacyValue::None,
+                },
+            ],
+        };
+        worker.ghost_privacy_fetched(generation, Ok(blacklist_resp.clone()));
+        let merged_bl = worker.load_ghost_saved_privacy().unwrap();
+        assert_eq!(
+            merged_bl.last, None,
+            "ContactBlacklist must remain unprotected/untouched"
+        );
+        assert_eq!(merged_bl.online.as_deref(), Some("all"));
+        assert_eq!(merged_bl.read_receipts.as_deref(), Some("all"));
+        assert_eq!(
+            merged_bl.apply_ops(&blacklist_resp),
+            vec![(PrivacyCategory::Online, PrivacyValue::MatchLastSeen)]
+        );
     }
 }

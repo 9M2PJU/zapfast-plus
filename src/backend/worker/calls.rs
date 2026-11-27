@@ -778,6 +778,13 @@ impl Worker {
             return;
         }
         if self.call_busy() {
+            if self.gb.ghost_mode || self.gb.hide_second_tick {
+                log::debug!(
+                    "[CALL] ghost/hide-second-tick active: suppressing auto-reject on busy offer call_id={}",
+                    action.call_id()
+                );
+                return;
+            }
             // Refuse it to the caller rather than dropping it. An offer that is only dropped leaves
             // the other side ringing until its own protocol timeout, believing this device might
             // still answer; a real `<reject>` ends it there and then. The call that is already up
@@ -806,6 +813,12 @@ impl Worker {
         // side ringing until its own protocol timeout, believing this device might still answer,
         // while a real `<reject>` ends it there and then.
         if !rings_in(&chat, group) {
+            if self.gb.ghost_mode || self.gb.hide_second_tick {
+                log::debug!(
+                    "[CALL] ghost/hide-second-tick active: suppressing auto-reject on non-direct offer group={group}"
+                );
+                return;
+            }
             match self.client.as_ref() {
                 Some(client) => match client.voip().reject(incoming).await {
                     Ok(()) => log::warn!(

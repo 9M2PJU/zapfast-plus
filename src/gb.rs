@@ -150,12 +150,219 @@ impl ViewOncePairingProfile {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Archive metadata key storing this account's pre-Ghost server privacy snapshot.
+pub const GHOST_SAVED_PRIVACY_META_KEY: &str = "gb_ghost_saved_privacy";
+
+/// Wire-level privacy snapshot saved per account in its SQLite `archive` metadata
+/// before Ghost Mode applies account-wide privacy on WhatsApp's server.
+///
+/// `None` means a category was absent, protected (`ContactBlacklist` on `last`,
+/// which must never be overwritten), or already restored.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GhostSavedPrivacy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_receipts: Option<String>,
+}
+
+fn ghost_privacy_value_to_wire(
+    category: &whatsapp_rust::wacore::iq::privacy::PrivacyCategory,
+    value: &whatsapp_rust::wacore::iq::privacy::PrivacyValue,
+) -> Option<String> {
+    use whatsapp_rust::wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
+    match (category, value) {
+        (PrivacyCategory::Last, PrivacyValue::All) => Some("all".into()),
+        (PrivacyCategory::Last, PrivacyValue::Contacts) => Some("contacts".into()),
+        (PrivacyCategory::Last, PrivacyValue::None) => Some("none".into()),
+        // CRITICAL: never capture or overwrite a ContactBlacklist ("My contacts except...")
+        // because writing `last=none` would destroy the user's server exclusion list.
+        (PrivacyCategory::Last, PrivacyValue::ContactBlacklist) => None,
+        (PrivacyCategory::Online, PrivacyValue::All) => Some("all".into()),
+        (PrivacyCategory::Online, PrivacyValue::MatchLastSeen) => Some("match_last_seen".into()),
+        (PrivacyCategory::ReadReceipts, PrivacyValue::All) => Some("all".into()),
+        (PrivacyCategory::ReadReceipts, PrivacyValue::None) => Some("none".into()),
+        _ => None,
+    }
+}
+
+fn ghost_privacy_value_from_wire(
+    category: &whatsapp_rust::wacore::iq::privacy::PrivacyCategory,
+    raw: &str,
+) -> Option<whatsapp_rust::wacore::iq::privacy::PrivacyValue> {
+    use whatsapp_rust::wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
+    match (category, raw) {
+        (PrivacyCategory::Last, "all") => Some(PrivacyValue::All),
+        (PrivacyCategory::Last, "contacts") => Some(PrivacyValue::Contacts),
+        (PrivacyCategory::Last, "none") => Some(PrivacyValue::None),
+        (PrivacyCategory::Online, "all") => Some(PrivacyValue::All),
+        (PrivacyCategory::Online, "match_last_seen") => Some(PrivacyValue::MatchLastSeen),
+        (PrivacyCategory::ReadReceipts, "all") => Some(PrivacyValue::All),
+        (PrivacyCategory::ReadReceipts, "none") => Some(PrivacyValue::None),
+        _ => None,
+    }
+}
+
+impl GhostSavedPrivacy {
+    /// Captures the account's current `Last`, `Online`, and `ReadReceipts` values
+    /// before Ghost Mode overwrites them. If `Last` is `ContactBlacklist`, records
+    /// `last: None` so the exclusion list is preserved untouched.
+    pub fn from_response(
+        response: &whatsapp_rust::wacore::iq::privacy::PrivacySettingsResponse,
+    ) -> Self {
+        use whatsapp_rust::wacore::iq::privacy::PrivacyCategory;
+        Self {
+            last: response
+                .get_value(&PrivacyCategory::Last)
+                .and_then(|v| ghost_privacy_value_to_wire(&PrivacyCategory::Last, v)),
+            online: response
+                .get_value(&PrivacyCategory::Online)
+                .and_then(|v| ghost_privacy_value_to_wire(&PrivacyCategory::Online, v)),
+            read_receipts: response
+                .get_value(&PrivacyCategory::ReadReceipts)
+                .and_then(|v| ghost_privacy_value_to_wire(&PrivacyCategory::ReadReceipts, v)),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.last.is_none() && self.online.is_none() && self.read_receipts.is_none()
+    }
+
+    pub fn to_json(&self) -> Option<String> {
+        serde_json::to_string(self).ok()
+    }
+
+    pub fn from_json(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        serde_json::from_str(trimmed).ok()
+    }
+
+    /// Fills any `None` fields from `fresh` without overwriting existing `Some(...)`
+    /// values. Returns `true` if any field changed.
+    ///
+    /// Because `from_response` leaves `last: None` for `PrivacyValue::ContactBlacklist`,
+    /// merging a fresh server response never captures or overwrites a contact blacklist.
+    pub fn merge_missing(&mut self, fresh: &Self) -> bool {
+        let mut changed = false;
+        if self.last.is_none() && fresh.last.is_some() {
+            self.last = fresh.last.clone();
+            changed = true;
+        }
+        if self.online.is_none() && fresh.online.is_some() {
+            self.online = fresh.online.clone();
+            changed = true;
+        }
+        if self.read_receipts.is_none() && fresh.read_receipts.is_some() {
+            self.read_receipts = fresh.read_receipts.clone();
+            changed = true;
+        }
+        changed
+    }
+
+    /// Computes the privacy `set` operations required to enforce Ghost Mode on the server.
+    ///
+    /// Only writes categories that have a saved pre-Ghost value in `self` (so no
+    /// server setting is overwritten without a saved restore value), and never
+    /// overwrites `Last` when the current server value is `ContactBlacklist`.
+    pub fn apply_ops(
+        &self,
+        current: &whatsapp_rust::wacore::iq::privacy::PrivacySettingsResponse,
+    ) -> Vec<(
+        whatsapp_rust::wacore::iq::privacy::PrivacyCategory,
+        whatsapp_rust::wacore::iq::privacy::PrivacyValue,
+    )> {
+        use whatsapp_rust::wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
+        let mut ops = Vec::with_capacity(3);
+        let current_last = current.get_value(&PrivacyCategory::Last);
+        if self.last.is_some()
+            && !matches!(
+                current_last,
+                Some(PrivacyValue::ContactBlacklist | PrivacyValue::None)
+            )
+        {
+            ops.push((PrivacyCategory::Last, PrivacyValue::None));
+        }
+        if self.online.is_some()
+            && !matches!(
+                current.get_value(&PrivacyCategory::Online),
+                Some(PrivacyValue::MatchLastSeen)
+            )
+        {
+            ops.push((PrivacyCategory::Online, PrivacyValue::MatchLastSeen));
+        }
+        if self.read_receipts.is_some()
+            && !matches!(
+                current.get_value(&PrivacyCategory::ReadReceipts),
+                Some(PrivacyValue::None)
+            )
+        {
+            ops.push((PrivacyCategory::ReadReceipts, PrivacyValue::None));
+        }
+        ops
+    }
+
+    /// Computes the privacy `set` operations needed to restore every saved category.
+    pub fn restore_ops(
+        &self,
+    ) -> Vec<(
+        whatsapp_rust::wacore::iq::privacy::PrivacyCategory,
+        whatsapp_rust::wacore::iq::privacy::PrivacyValue,
+    )> {
+        use whatsapp_rust::wacore::iq::privacy::PrivacyCategory;
+        let mut ops = Vec::with_capacity(3);
+        if let Some(raw) = self.last.as_deref()
+            && let Some(val) = ghost_privacy_value_from_wire(&PrivacyCategory::Last, raw)
+        {
+            ops.push((PrivacyCategory::Last, val));
+        }
+        if let Some(raw) = self.online.as_deref()
+            && let Some(val) = ghost_privacy_value_from_wire(&PrivacyCategory::Online, raw)
+        {
+            ops.push((PrivacyCategory::Online, val));
+        }
+        if let Some(raw) = self.read_receipts.as_deref()
+            && let Some(val) = ghost_privacy_value_from_wire(&PrivacyCategory::ReadReceipts, raw)
+        {
+            ops.push((PrivacyCategory::ReadReceipts, val));
+        }
+        ops
+    }
+
+    /// Removes categories whose restoration IQ succeeded, leaving any failed fields
+    /// queued for retry on the next reconnect.
+    pub fn clear_restored(
+        &mut self,
+        restored: &[whatsapp_rust::wacore::iq::privacy::PrivacyCategory],
+    ) {
+        use whatsapp_rust::wacore::iq::privacy::PrivacyCategory;
+        for category in restored {
+            match category {
+                PrivacyCategory::Last => self.last = None,
+                PrivacyCategory::Online => self.online = None,
+                PrivacyCategory::ReadReceipts => self.read_receipts = None,
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Backend-side GB flags forwarded to the WhatsApp worker via `Command::SetGbConfig`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GbWorkerConfig {
     pub freeze_last_seen: bool,
     pub hide_second_tick: bool,
     pub ghost_mode: bool,
+    /// Sync account-wide WhatsApp server privacy (`last`, `online`, `readreceipts`) while Ghost Mode is active.
+    pub ghost_sync_account_privacy: bool,
     pub read_receipts_on_reply: bool,
     pub anti_delete_messages: bool,
     pub anti_delete_status: bool,
@@ -171,6 +378,26 @@ pub struct GbWorkerConfig {
     pub view_once_pairing_profile: ViewOncePairingProfile,
 }
 
+impl Default for GbWorkerConfig {
+    fn default() -> Self {
+        Self {
+            freeze_last_seen: false,
+            hide_second_tick: false,
+            ghost_mode: false,
+            ghost_sync_account_privacy: true,
+            read_receipts_on_reply: false,
+            anti_delete_messages: false,
+            anti_delete_status: false,
+            anonymous_status_view: false,
+            send_images_hd: false,
+            preserve_view_once: false,
+            view_once_android_pairing: false,
+            view_once_android_business: false,
+            view_once_pairing_profile: ViewOncePairingProfile::default(),
+        }
+    }
+}
+
 /// Persistent GBWhatsApp-inspired settings stored under `settings.json -> "gb"`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -184,6 +411,9 @@ pub struct GbSettings {
     pub read_receipts_on_reply: bool,
     /// 4. Ghost mode: freeze last seen, hide typing/recording, block read/status receipts.
     pub ghost_mode: bool,
+    /// 4b. Sync server-side account privacy (`last`, `online`, `readreceipts`) while Ghost Mode is active.
+    #[serde(default = "default_true")]
+    pub ghost_sync_account_privacy: bool,
     /// 5. Anti-delete messages: preserve content when a sender revokes a message.
     pub anti_delete_messages: bool,
     /// 6. Anti-delete status: keep captured status updates even if revoked by sender.
@@ -263,6 +493,7 @@ impl Default for GbSettings {
             hide_second_tick: false,
             read_receipts_on_reply: false,
             ghost_mode: false,
+            ghost_sync_account_privacy: true,
             anti_delete_messages: false,
             anti_delete_status: true,
             anonymous_status_view: true,
@@ -330,6 +561,7 @@ impl GbSettings {
             freeze_last_seen: self.freeze_last_seen || self.ghost_mode,
             hide_second_tick: self.hide_second_tick || self.ghost_mode,
             ghost_mode: self.ghost_mode,
+            ghost_sync_account_privacy: self.ghost_sync_account_privacy,
             read_receipts_on_reply: self.read_receipts_on_reply,
             anti_delete_messages: self.anti_delete_messages,
             anti_delete_status: self.anti_delete_status,
@@ -1063,5 +1295,214 @@ mod tests {
             ViewOncePairingProfile::Ios
         );
         assert!(!roundtrip.view_once_android_business);
+    }
+
+    #[test]
+    fn ghost_sync_account_privacy_defaults_true_and_propagates() {
+        assert!(GbWorkerConfig::default().ghost_sync_account_privacy);
+        let mut settings = GbSettings::default();
+        assert!(settings.ghost_sync_account_privacy);
+        assert!(settings.worker_config().ghost_sync_account_privacy);
+
+        // Older settings.json without ghost_sync_account_privacy defaults to true.
+        let legacy: GbSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.ghost_sync_account_privacy);
+
+        settings.ghost_sync_account_privacy = false;
+        assert!(!settings.worker_config().ghost_sync_account_privacy);
+        let json = serde_json::to_string(&settings).unwrap();
+        let roundtrip: GbSettings = serde_json::from_str(&json).unwrap();
+        assert!(!roundtrip.ghost_sync_account_privacy);
+    }
+
+    #[test]
+    fn ghost_saved_privacy_serialization_and_apply_restore_ops() {
+        use whatsapp_rust::wacore::iq::privacy::{
+            PrivacyCategory, PrivacySetting, PrivacySettingsResponse, PrivacyValue,
+        };
+        let resp = PrivacySettingsResponse {
+            settings: vec![
+                PrivacySetting {
+                    category: PrivacyCategory::Last,
+                    value: PrivacyValue::Contacts,
+                },
+                PrivacySetting {
+                    category: PrivacyCategory::Online,
+                    value: PrivacyValue::All,
+                },
+                PrivacySetting {
+                    category: PrivacyCategory::ReadReceipts,
+                    value: PrivacyValue::All,
+                },
+            ],
+        };
+        let mut snap = GhostSavedPrivacy::from_response(&resp);
+        assert_eq!(snap.last.as_deref(), Some("contacts"));
+        assert_eq!(snap.online.as_deref(), Some("all"));
+        assert_eq!(snap.read_receipts.as_deref(), Some("all"));
+        assert!(!snap.is_empty());
+
+        let json = snap.to_json().unwrap();
+        let parsed = GhostSavedPrivacy::from_json(&json).unwrap();
+        assert_eq!(parsed, snap);
+        assert_eq!(GhostSavedPrivacy::from_json("   "), None);
+
+        assert_eq!(
+            snap.apply_ops(&resp),
+            vec![
+                (PrivacyCategory::Last, PrivacyValue::None),
+                (PrivacyCategory::Online, PrivacyValue::MatchLastSeen),
+                (PrivacyCategory::ReadReceipts, PrivacyValue::None),
+            ]
+        );
+        assert_eq!(
+            snap.restore_ops(),
+            vec![
+                (PrivacyCategory::Last, PrivacyValue::Contacts),
+                (PrivacyCategory::Online, PrivacyValue::All),
+                (PrivacyCategory::ReadReceipts, PrivacyValue::All),
+            ]
+        );
+
+        // Partial restore clears only categories that succeeded so failures retry on reconnect.
+        snap.clear_restored(&[PrivacyCategory::Last, PrivacyCategory::Online]);
+        assert!(!snap.is_empty());
+        assert_eq!(
+            snap.restore_ops(),
+            vec![(PrivacyCategory::ReadReceipts, PrivacyValue::All)]
+        );
+        snap.clear_restored(&[PrivacyCategory::ReadReceipts]);
+        assert!(snap.is_empty());
+        assert!(snap.restore_ops().is_empty());
+    }
+
+    #[test]
+    fn ghost_saved_privacy_preserves_contact_blacklist_for_last_seen() {
+        use whatsapp_rust::wacore::iq::privacy::{
+            PrivacyCategory, PrivacySetting, PrivacySettingsResponse, PrivacyValue,
+        };
+        let resp = PrivacySettingsResponse {
+            settings: vec![
+                PrivacySetting {
+                    category: PrivacyCategory::Last,
+                    value: PrivacyValue::ContactBlacklist,
+                },
+                PrivacySetting {
+                    category: PrivacyCategory::Online,
+                    value: PrivacyValue::All,
+                },
+                PrivacySetting {
+                    category: PrivacyCategory::ReadReceipts,
+                    value: PrivacyValue::All,
+                },
+            ],
+        };
+        let snap = GhostSavedPrivacy::from_response(&resp);
+        assert_eq!(
+            snap.last, None,
+            "ContactBlacklist must never be captured or overwritten"
+        );
+        assert_eq!(snap.online.as_deref(), Some("all"));
+        assert_eq!(snap.read_receipts.as_deref(), Some("all"));
+
+        // Apply MUST skip Last while still applying Online + ReadReceipts.
+        assert_eq!(
+            snap.apply_ops(&resp),
+            vec![
+                (PrivacyCategory::Online, PrivacyValue::MatchLastSeen),
+                (PrivacyCategory::ReadReceipts, PrivacyValue::None),
+            ]
+        );
+        // Restore MUST skip Last while restoring Online + ReadReceipts.
+        assert_eq!(
+            snap.restore_ops(),
+            vec![
+                (PrivacyCategory::Online, PrivacyValue::All),
+                (PrivacyCategory::ReadReceipts, PrivacyValue::All),
+            ]
+        );
+        // Even if someone manually injected contact_blacklist in JSON, restore refuses to write it.
+        let tampered = GhostSavedPrivacy {
+            last: Some("contact_blacklist".into()),
+            online: Some("all".into()),
+            read_receipts: None,
+        };
+        assert_eq!(
+            tampered.restore_ops(),
+            vec![(PrivacyCategory::Online, PrivacyValue::All)]
+        );
+    }
+
+    #[test]
+    fn ghost_saved_privacy_merge_missing_and_apply_ops_guard_unsaved_fields() {
+        use whatsapp_rust::wacore::iq::privacy::{
+            PrivacyCategory, PrivacySetting, PrivacySettingsResponse, PrivacyValue,
+        };
+        let all_open = PrivacySettingsResponse {
+            settings: vec![
+                PrivacySetting {
+                    category: PrivacyCategory::Last,
+                    value: PrivacyValue::All,
+                },
+                PrivacySetting {
+                    category: PrivacyCategory::Online,
+                    value: PrivacyValue::All,
+                },
+                PrivacySetting {
+                    category: PrivacyCategory::ReadReceipts,
+                    value: PrivacyValue::All,
+                },
+            ],
+        };
+        // apply_ops never overwrites a category without a saved restore value.
+        let only_last = GhostSavedPrivacy {
+            last: Some("all".into()),
+            online: None,
+            read_receipts: None,
+        };
+        assert_eq!(
+            only_last.apply_ops(&all_open),
+            vec![(PrivacyCategory::Last, PrivacyValue::None)]
+        );
+
+        // merge_missing fills only None fields while keeping existing Some(...) untouched.
+        let mut partial = GhostSavedPrivacy {
+            last: Some("contacts".into()),
+            online: None,
+            read_receipts: None,
+        };
+        let fresh = GhostSavedPrivacy::from_response(&all_open);
+        assert!(partial.merge_missing(&fresh));
+        assert_eq!(partial.last.as_deref(), Some("contacts"));
+        assert_eq!(partial.online.as_deref(), Some("all"));
+        assert_eq!(partial.read_receipts.as_deref(), Some("all"));
+        assert!(!partial.merge_missing(&fresh));
+
+        // Merging a ContactBlacklist response keeps last=None.
+        let mut blacklist_snap = GhostSavedPrivacy {
+            last: None,
+            online: Some("all".into()),
+            read_receipts: None,
+        };
+        let blacklist_fresh = GhostSavedPrivacy::from_response(&PrivacySettingsResponse {
+            settings: vec![
+                PrivacySetting {
+                    category: PrivacyCategory::Last,
+                    value: PrivacyValue::ContactBlacklist,
+                },
+                PrivacySetting {
+                    category: PrivacyCategory::Online,
+                    value: PrivacyValue::MatchLastSeen,
+                },
+                PrivacySetting {
+                    category: PrivacyCategory::ReadReceipts,
+                    value: PrivacyValue::All,
+                },
+            ],
+        });
+        assert!(blacklist_snap.merge_missing(&blacklist_fresh));
+        assert_eq!(blacklist_snap.last, None);
+        assert_eq!(blacklist_snap.online.as_deref(), Some("all"));
+        assert_eq!(blacklist_snap.read_receipts.as_deref(), Some("all"));
     }
 }

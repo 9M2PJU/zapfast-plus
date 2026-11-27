@@ -281,10 +281,11 @@ pub enum Command {
         chat: ChatId,
         text: String,
     },
-    /// Marks a visible chat read and optionally sends receipts.
+    /// Marks a visible chat read and optionally sends or defers receipts.
     MarkRead {
         chat: ChatId,
         receipts: bool,
+        defer_receipts: bool,
     },
     /// Marks a chat with nothing pending as unread, here and on the phone.
     MarkUnread(ChatId),

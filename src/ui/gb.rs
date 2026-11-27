@@ -43,7 +43,7 @@ fn privacy_section(app: &App) -> Section {
     // #4 Modo fantasma (master switch)
     s.row(
         "Modo fantasma",
-        "Congela visto por último, mantém apenas 1 visto, oculta indicador de digitação e bloqueia confirmações de leitura e status de uma vez.",
+        "Congela visto por último, ativa recibos passivos (1 visto local), oculta digitação, pausa respostas automáticas e bloqueia confirmações de leitura, áudio, status e chamadas.",
         |ui, app| {
             let mut on = app.settings.gb.ghost_mode;
             let resp = widgets::switch(ui, &app.palette, &mut on);
@@ -51,6 +51,20 @@ fn privacy_section(app: &App) -> Section {
             if resp.changed() {
                 app.actions.push(Action::GbToggleGhostMode);
             }
+        },
+    );
+
+    // #4b Sincronizar privacidade na conta no Modo Fantasma
+    s.row(
+        "Sincronizar privacidade na conta no Modo Fantasma",
+        "Aplica no servidor do WhatsApp: Visto por último = Ninguém (preservando lista de exceções), Online = Mesmo que visto por último e Confirmações de leitura = Desativado, evitando vazamentos de Online, Visto por último, vistos azuis em conversas privadas e visualizações de Status pelo celular conectado. Restaura os valores anteriores ao desativar (o WhatsApp aplica reciprocidade enquanto ativo).",
+        |ui, app| {
+            gb_switch(
+                ui,
+                app,
+                |g| g.ghost_sync_account_privacy,
+                |g, v| g.ghost_sync_account_privacy = v,
+            );
         },
     );
 
@@ -70,8 +84,8 @@ fn privacy_section(app: &App) -> Section {
 
     // #2 Ocultar segundo visto (manter apenas 1 visto)
     s.row(
-        "Ocultar segundo visto (mostrar apenas 1 visto)",
-        "Mantém recibos de entrega passivos (inactive) e bloqueia recibos de leitura/áudio pelo ZapFast Plus para exibir só 1 visto. Se o celular principal estiver online, o WhatsApp do telefone ainda enviará o 2º visto.",
+        "Ocultar 2º visto (1 visto)",
+        "O ZapFast Plus envia apenas recibos passivos (inactive) e bloqueia todos os vazamentos locais (digitação, leitura, áudio reproduzido, status e recibos de chamada). O celular principal conectado ainda confirma a entrega de forma independente enquanto tiver acesso à internet (1 visto real exige o celular offline ou em Modo Avião).",
         |ui, app| {
             gb_switch(
                 ui,
@@ -1139,7 +1153,10 @@ fn show_statuses_dialog(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         theme::text(ui, "Status capturados", theme::semibold(16.0), palette.text);
         ui.add_space(8.0);
-        if app.settings.gb.anonymous_status_view || app.settings.gb.ghost_mode {
+        if app.settings.gb.anonymous_status_view
+            || app.settings.gb.ghost_mode
+            || app.settings.gb.hide_second_tick
+        {
             theme::text(ui, "• Visualização anônima ativa", theme::medium(12.0), palette.accent);
         }
     });

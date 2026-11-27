@@ -3290,11 +3290,12 @@ impl Worker {
     /// WhatsApp holds back push notifications on the phone while a linked
     /// device is available, as WhatsApp Web does while its tab has focus.
     fn announce_presence(&mut self, online: bool) {
-        let online = if self.gb.freeze_last_seen || self.gb.ghost_mode {
-            false
-        } else {
-            online
-        };
+        let passive_only =
+            self.gb.freeze_last_seen || self.gb.hide_second_tick || self.gb.ghost_mode;
+        let online = if passive_only { false } else { online };
+        if passive_only && let Some(client) = &self.client {
+            client.set_force_active_delivery_receipts(false);
+        }
         if self.online_sent == Some(online)
             || self.presence_in_flight
             || !matches!(self.status, LinkStatus::Connected)
@@ -3312,6 +3313,7 @@ impl Worker {
             let result = if online {
                 presence.set_available().await
             } else {
+                client.set_force_active_delivery_receipts(false);
                 presence.set_unavailable().await
             };
             if let Err(error) = &result {
@@ -8541,7 +8543,7 @@ impl Worker {
                 receipts,
             } => {
                 self.store_played(&chat, &message);
-                if receipts {
+                if receipts && !self.gb.ghost_mode && !self.gb.hide_second_tick {
                     self.mark_played(chat, message, sender);
                 }
             }
@@ -8728,17 +8730,23 @@ impl Worker {
                 });
             }
             Command::SetGbConfig(cfg) => {
-                let prev_frozen = self.gb.freeze_last_seen || self.gb.ghost_mode;
+                let prev_passive =
+                    self.gb.freeze_last_seen || self.gb.hide_second_tick || self.gb.ghost_mode;
                 self.gb = cfg;
-                let now_frozen = self.gb.freeze_last_seen || self.gb.ghost_mode;
-                if now_frozen {
+                let now_passive =
+                    self.gb.freeze_last_seen || self.gb.hide_second_tick || self.gb.ghost_mode;
+                if now_passive {
+                    if let Some(client) = &self.client {
+                        client.set_force_active_delivery_receipts(false);
+                    }
                     self.announce_presence(false);
-                } else if prev_frozen && self.online_wanted {
+                } else if prev_passive && self.online_wanted {
                     self.announce_presence(true);
                 }
             }
             Command::FlushDeferredReceipts(chat) => {
                 if !self.gb.ghost_mode
+                    && !self.gb.hide_second_tick
                     && let Some(ids) = self.deferred_receipts.remove(&chat)
                 {
                     self.send_read_receipts(chat, ids);
@@ -10305,7 +10313,11 @@ impl Worker {
                 .unread_incoming(&chat, row.unread)
                 .unwrap_or_default()
         } else {
-            if self.gb.read_receipts_on_reply && !self.gb.ghost_mode && row.unread > 0 {
+            if self.gb.read_receipts_on_reply
+                && !self.gb.ghost_mode
+                && !self.gb.hide_second_tick
+                && row.unread > 0
+            {
                 let deferred = self
                     .archive
                     .unread_incoming(&chat, row.unread)
@@ -10403,7 +10415,7 @@ impl Worker {
     }
 
     fn send_read_receipts(&self, chat: ChatId, ids: Vec<(String, String)>) {
-        if ids.is_empty() {
+        if ids.is_empty() || self.gb.ghost_mode || self.gb.hide_second_tick {
             return;
         }
         let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&chat)) else {

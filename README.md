@@ -22,8 +22,9 @@ Original copyright, license terms, and third-party notices remain in [LICENSE](L
 All extra controls live under the GB sections in Settings and in chat/message context menus.
 
 ### Privacy and discretion
-- Ghost mode master switch (freezes online presence, hides typing indicator, and blocks read and status receipts)
+- Ghost mode master switch (freezes online presence, hides second tick, hides typing indicator, and blocks read, played, and status receipts)
 - Freeze last seen / online presence
+- Hide second tick (keeps delivery receipts in passive `inactive` mode and blocks read and played receipts from ZapFast Plus; if the primary phone is online, WhatsApp on the phone still sends its own delivery receipt)
 - Send read receipts only after replying in a chat
 - Anti-delete messages (keeps local copy when a sender revokes a message and marks the bubble)
 - Anti-delete status (retains captured status updates locally even if revoked)

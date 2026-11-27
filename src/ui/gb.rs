@@ -43,7 +43,7 @@ fn privacy_section(app: &App) -> Section {
     // #4 Modo fantasma (master switch)
     s.row(
         "Modo fantasma",
-        "Congela visto por último, oculta indicador de digitação e bloqueia confirmações de leitura e status de uma vez.",
+        "Congela visto por último, mantém apenas 1 visto, oculta indicador de digitação e bloqueia confirmações de leitura e status de uma vez.",
         |ui, app| {
             let mut on = app.settings.gb.ghost_mode;
             let resp = widgets::switch(ui, &app.palette, &mut on);
@@ -64,6 +64,20 @@ fn privacy_section(app: &App) -> Section {
                 app,
                 |g| g.freeze_last_seen,
                 |g, v| g.freeze_last_seen = v,
+            );
+        },
+    );
+
+    // #2 Ocultar segundo visto (manter apenas 1 visto)
+    s.row(
+        "Ocultar segundo visto (mostrar apenas 1 visto)",
+        "Mantém recibos de entrega passivos (inactive) e bloqueia recibos de leitura/áudio pelo ZapFast Plus para exibir só 1 visto. Se o celular principal estiver online, o WhatsApp do telefone ainda enviará o 2º visto.",
+        |ui, app| {
+            gb_switch(
+                ui,
+                app,
+                |g| g.hide_second_tick,
+                |g, v| g.hide_second_tick = v,
             );
         },
     );

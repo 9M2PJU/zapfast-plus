@@ -6224,10 +6224,12 @@ impl App {
             known.marked_unread = false;
             known.unread_mention = None;
         }
+        let suppress_receipts =
+            self.settings.gb.ghost_mode || self.settings.gb.hide_second_tick;
         let send_receipts = self.account().settings.send_read_receipts
-            && !self.settings.gb.ghost_mode
+            && !suppress_receipts
             && !self.settings.gb.read_receipts_on_reply;
-        if self.settings.gb.read_receipts_on_reply && !self.settings.gb.ghost_mode {
+        if self.settings.gb.read_receipts_on_reply && !suppress_receipts {
             self.gb.pending_read_receipts.insert(chat.to_owned());
         }
         // Clear local unread state regardless of receipt settings.
@@ -11472,7 +11474,9 @@ impl App {
             chat,
             message,
             sender,
-            receipts: self.account().settings.send_read_receipts,
+            receipts: self.account().settings.send_read_receipts
+                && !self.settings.gb.ghost_mode
+                && !self.settings.gb.hide_second_tick,
         });
     }
 
@@ -12765,7 +12769,10 @@ impl App {
 
     /// Sends deferred read receipts for `chat` once the user replies.
     pub fn flush_deferred_receipts(&mut self, chat: &str) {
-        if self.gb.pending_read_receipts.remove(chat) && !self.settings.gb.ghost_mode {
+        if self.gb.pending_read_receipts.remove(chat)
+            && !self.settings.gb.ghost_mode
+            && !self.settings.gb.hide_second_tick
+        {
             self.backend
                 .send(Command::FlushDeferredReceipts(chat.to_owned()));
         }

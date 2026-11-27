@@ -91,6 +91,7 @@ pub struct StatusEntry {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GbWorkerConfig {
     pub freeze_last_seen: bool,
+    pub hide_second_tick: bool,
     pub ghost_mode: bool,
     pub read_receipts_on_reply: bool,
     pub anti_delete_messages: bool,
@@ -106,6 +107,8 @@ pub struct GbSettings {
     // --- Privacidade e discrição ---
     /// 1. Freeze last seen / online presence.
     pub freeze_last_seen: bool,
+    /// 2. Hide second delivery tick: keep passive `inactive` delivery receipts and block read/played receipts.
+    pub hide_second_tick: bool,
     /// 3. Send read receipts only after replying in a chat.
     pub read_receipts_on_reply: bool,
     /// 4. Ghost mode: freeze last seen, hide typing/recording, block read/status receipts.
@@ -174,6 +177,7 @@ impl Default for GbSettings {
     fn default() -> Self {
         Self {
             freeze_last_seen: false,
+            hide_second_tick: false,
             read_receipts_on_reply: false,
             ghost_mode: false,
             anti_delete_messages: false,
@@ -219,6 +223,7 @@ impl GbSettings {
     pub fn worker_config(&self) -> GbWorkerConfig {
         GbWorkerConfig {
             freeze_last_seen: self.freeze_last_seen || self.ghost_mode,
+            hide_second_tick: self.hide_second_tick || self.ghost_mode,
             ghost_mode: self.ghost_mode,
             read_receipts_on_reply: self.read_receipts_on_reply,
             anti_delete_messages: self.anti_delete_messages,
@@ -810,5 +815,16 @@ mod tests {
         assert!(rt.statuses[0].deleted_by_sender);
         assert!(rt.handle_status_revoke("st1", false));
         assert!(rt.statuses.is_empty());
+    }
+
+    #[test]
+    fn hide_second_tick_propagates_to_worker_config() {
+        let mut settings = GbSettings::default();
+        assert!(!settings.worker_config().hide_second_tick);
+        settings.hide_second_tick = true;
+        assert!(settings.worker_config().hide_second_tick);
+        settings.hide_second_tick = false;
+        settings.ghost_mode = true;
+        assert!(settings.worker_config().hide_second_tick);
     }
 }

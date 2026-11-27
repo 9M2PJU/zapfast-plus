@@ -87,6 +87,69 @@ pub struct StatusEntry {
     pub viewed: bool,
 }
 
+/// Companion pairing identity used when View-Once compatibility mode is enabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewOncePairingProfile {
+    /// Baileys `Browsers.android('13')` wire shape (`Platform::ANDROID`, no `web_info`,
+    /// `passive_login = true`, `DeviceProps(os="13", 10.15.7, ANDROID_PHONE)`, QR `,9`).
+    #[default]
+    AndroidBaileys,
+    /// `@neoxr/baileys` Android + Chrome hybrid (`Platform::ANDROID`, `web_info = WEB_BROWSER`,
+    /// `passive_login = true`, `DeviceProps(os="Mac OS", 10.15.7, CHROME)`, QR `,1`).
+    AndroidWeb,
+    /// `@neoxr/baileys` iOS + Chrome hybrid (`Platform::IOS`, `web_info = WEB_BROWSER`,
+    /// `passive_login = true`, `DeviceProps(os="Mac OS", 10.15.7, CHROME)`, QR `,1`).
+    Ios,
+    /// WhatsApp Business (`Platform::SMB_ANDROID`, `web_info = WEB_BROWSER`,
+    /// `passive_login = false`, `DeviceProps(os="Android", app_version, ANDROID_PHONE)`, QR `,1`).
+    Business,
+}
+
+impl ViewOncePairingProfile {
+    pub const ALL: [Self; 4] = [
+        Self::AndroidBaileys,
+        Self::AndroidWeb,
+        Self::Ios,
+        Self::Business,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AndroidBaileys => "Android (Baileys)",
+            Self::AndroidWeb => "Android (Chrome)",
+            Self::Ios => "iOS (iPhone)",
+            Self::Business => "WhatsApp Business",
+        }
+    }
+
+    pub const fn log_name(self) -> &'static str {
+        match self {
+            Self::AndroidBaileys => "android_baileys",
+            Self::AndroidWeb => "android_web",
+            Self::Ios => "ios",
+            Self::Business => "business",
+        }
+    }
+
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::AndroidBaileys => {
+                "Perfil Baileys Android 13 (Platform::ANDROID sem web_info, passive_login=true, QR tipo 9). Recomendado para WhatsApp pessoal."
+            }
+            Self::AndroidWeb => {
+                "Perfil híbrido Android + Chrome (Platform::ANDROID com web_info, passive_login=true, QR tipo 1). Alternativa para WhatsApp pessoal."
+            }
+            Self::Ios => {
+                "Perfil híbrido iOS + Chrome (Platform::IOS com web_info, passive_login=true, QR tipo 1). Alternativa para conta pessoal em iPhone."
+            }
+            Self::Business => {
+                "Perfil WhatsApp Business (Platform::SMB_ANDROID com web_info, QR tipo 1). Use quando o celular principal roda WhatsApp Business."
+            }
+        }
+    }
+}
+
 /// Backend-side GB flags forwarded to the WhatsApp worker via `Command::SetGbConfig`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GbWorkerConfig {
@@ -100,10 +163,12 @@ pub struct GbWorkerConfig {
     pub send_images_hd: bool,
     /// Preserve and decrypt View-Once media locally when media keys arrive.
     pub preserve_view_once: bool,
-    /// Pair fresh sessions with Android native ClientProfile and DeviceProps (`PlatformType::ANDROID_PHONE`).
+    /// Pair fresh sessions with a mobile-compatible ClientProfile and DeviceProps for live View-Once keys.
     pub view_once_android_pairing: bool,
-    /// Use `ClientProfile::smb_android` (with `WebSubPlatform::WEB_BROWSER`) when primary phone runs WhatsApp Business.
+    /// Kept in sync with `view_once_pairing_profile == ViewOncePairingProfile::Business`.
     pub view_once_android_business: bool,
+    /// Selected companion pairing profile when `view_once_android_pairing` is enabled.
+    pub view_once_pairing_profile: ViewOncePairingProfile,
 }
 
 /// Persistent GBWhatsApp-inspired settings stored under `settings.json -> "gb"`.
@@ -133,10 +198,14 @@ pub struct GbSettings {
     pub preserve_view_once: bool,
     /// View-Once mask: require clicking a preserved view-once card before revealing its preview inline.
     pub view_once_reveal_on_click: bool,
-    /// View-Once pairing compatibility: register fresh sessions with Android ClientProfile and `PlatformType::ANDROID_PHONE`.
+    /// View-Once pairing compatibility: register fresh sessions with a mobile-compatible profile.
     pub view_once_android_pairing: bool,
-    /// View-Once pairing compatibility for WhatsApp Business accounts (`Platform::SMB_ANDROID` + `web_info`).
+    /// Legacy WhatsApp Business flag; kept synced with `view_once_pairing_profile` for backward compatibility.
     pub view_once_android_business: bool,
+    /// Selected View-Once pairing profile. When absent in legacy `settings.json`, resolves to
+    /// `Business` if `view_once_android_business` is true, else `AndroidBaileys`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_once_pairing_profile: Option<ViewOncePairingProfile>,
 
     // --- Mensagens e produtividade (11-20) ---
     /// 11. Scheduled messages queued for automatic dispatch.
@@ -203,6 +272,7 @@ impl Default for GbSettings {
             view_once_reveal_on_click: true,
             view_once_android_pairing: false,
             view_once_android_business: false,
+            view_once_pairing_profile: None,
             scheduled_messages: Vec::new(),
             auto_reply_enabled: false,
             auto_reply_rules: Vec::new(),
@@ -238,7 +308,24 @@ impl Default for GbSettings {
 }
 
 impl GbSettings {
+    /// Resolves the active View-Once pairing profile, migrating legacy
+    /// `view_once_android_business: true` configs when `view_once_pairing_profile` is absent.
+    pub fn effective_view_once_pairing_profile(&self) -> ViewOncePairingProfile {
+        match self.view_once_pairing_profile {
+            Some(profile) => profile,
+            None if self.view_once_android_business => ViewOncePairingProfile::Business,
+            None => ViewOncePairingProfile::default(),
+        }
+    }
+
+    /// Updates the View-Once pairing profile and keeps the legacy business flag in sync.
+    pub fn set_view_once_pairing_profile(&mut self, profile: ViewOncePairingProfile) {
+        self.view_once_pairing_profile = Some(profile);
+        self.view_once_android_business = profile == ViewOncePairingProfile::Business;
+    }
+
     pub fn worker_config(&self) -> GbWorkerConfig {
+        let view_once_pairing_profile = self.effective_view_once_pairing_profile();
         GbWorkerConfig {
             freeze_last_seen: self.freeze_last_seen || self.ghost_mode,
             hide_second_tick: self.hide_second_tick || self.ghost_mode,
@@ -250,7 +337,9 @@ impl GbSettings {
             send_images_hd: self.send_images_hd,
             preserve_view_once: self.preserve_view_once,
             view_once_android_pairing: self.view_once_android_pairing,
-            view_once_android_business: self.view_once_android_business,
+            view_once_android_business: view_once_pairing_profile
+                == ViewOncePairingProfile::Business,
+            view_once_pairing_profile,
         }
     }
 
@@ -857,25 +946,53 @@ mod tests {
         assert!(!worker_default.preserve_view_once);
         assert!(!worker_default.view_once_android_pairing);
         assert!(!worker_default.view_once_android_business);
+        assert_eq!(
+            worker_default.view_once_pairing_profile,
+            ViewOncePairingProfile::AndroidBaileys
+        );
 
         let mut settings = GbSettings::default();
         assert!(settings.preserve_view_once);
         assert!(settings.view_once_reveal_on_click);
         assert!(!settings.view_once_android_pairing);
         assert!(!settings.view_once_android_business);
+        assert_eq!(settings.view_once_pairing_profile, None);
+        assert_eq!(
+            settings.effective_view_once_pairing_profile(),
+            ViewOncePairingProfile::AndroidBaileys
+        );
 
         let cfg = settings.worker_config();
         assert!(cfg.preserve_view_once);
         assert!(!cfg.view_once_android_pairing);
         assert!(!cfg.view_once_android_business);
+        assert_eq!(
+            cfg.view_once_pairing_profile,
+            ViewOncePairingProfile::AndroidBaileys
+        );
 
         settings.preserve_view_once = false;
         settings.view_once_android_pairing = true;
-        settings.view_once_android_business = true;
+        settings.set_view_once_pairing_profile(ViewOncePairingProfile::Business);
         let cfg = settings.worker_config();
         assert!(!cfg.preserve_view_once);
         assert!(cfg.view_once_android_pairing);
         assert!(cfg.view_once_android_business);
+        assert_eq!(
+            cfg.view_once_pairing_profile,
+            ViewOncePairingProfile::Business
+        );
+
+        // Switching to a non-Business profile clears the legacy business flag.
+        settings.set_view_once_pairing_profile(ViewOncePairingProfile::Ios);
+        assert!(!settings.view_once_android_business);
+        assert_eq!(
+            settings.effective_view_once_pairing_profile(),
+            ViewOncePairingProfile::Ios
+        );
+        let cfg = settings.worker_config();
+        assert!(!cfg.view_once_android_business);
+        assert_eq!(cfg.view_once_pairing_profile, ViewOncePairingProfile::Ios);
 
         // Older settings.json without the new fields deserializes cleanly via #[serde(default)].
         let parsed: GbSettings = serde_json::from_str("{}").unwrap();
@@ -883,5 +1000,68 @@ mod tests {
         assert!(parsed.view_once_reveal_on_click);
         assert!(!parsed.view_once_android_pairing);
         assert!(!parsed.view_once_android_business);
+        assert_eq!(
+            parsed.effective_view_once_pairing_profile(),
+            ViewOncePairingProfile::AndroidBaileys
+        );
+    }
+
+    #[test]
+    fn view_once_legacy_business_json_migrates_to_business_profile() {
+        let legacy: GbSettings = serde_json::from_str(
+            r#"{"view_once_android_pairing": true, "view_once_android_business": true}"#,
+        )
+        .unwrap();
+        assert!(legacy.view_once_android_pairing);
+        assert!(legacy.view_once_android_business);
+        assert_eq!(legacy.view_once_pairing_profile, None);
+        assert_eq!(
+            legacy.effective_view_once_pairing_profile(),
+            ViewOncePairingProfile::Business
+        );
+        let cfg = legacy.worker_config();
+        assert!(cfg.view_once_android_pairing);
+        assert!(cfg.view_once_android_business);
+        assert_eq!(
+            cfg.view_once_pairing_profile,
+            ViewOncePairingProfile::Business
+        );
+
+        let legacy_non_biz: GbSettings = serde_json::from_str(
+            r#"{"view_once_android_pairing": true, "view_once_android_business": false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_non_biz.effective_view_once_pairing_profile(),
+            ViewOncePairingProfile::AndroidBaileys
+        );
+
+        // Explicit view_once_pairing_profile takes precedence over stale legacy bool.
+        let explicit: GbSettings = serde_json::from_str(
+            r#"{"view_once_android_pairing": true, "view_once_android_business": true, "view_once_pairing_profile": "android_web"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            explicit.effective_view_once_pairing_profile(),
+            ViewOncePairingProfile::AndroidWeb
+        );
+        let explicit_cfg = explicit.worker_config();
+        assert_eq!(
+            explicit_cfg.view_once_pairing_profile,
+            ViewOncePairingProfile::AndroidWeb
+        );
+        assert!(!explicit_cfg.view_once_android_business);
+
+        // Round-trip serialization preserves explicit profile and legacy flag sync.
+        let mut settings = GbSettings::default();
+        settings.view_once_android_pairing = true;
+        settings.set_view_once_pairing_profile(ViewOncePairingProfile::Ios);
+        let json = serde_json::to_string(&settings).unwrap();
+        let roundtrip: GbSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            roundtrip.effective_view_once_pairing_profile(),
+            ViewOncePairingProfile::Ios
+        );
+        assert!(!roundtrip.view_once_android_business);
     }
 }

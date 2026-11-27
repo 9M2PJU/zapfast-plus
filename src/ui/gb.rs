@@ -154,8 +154,8 @@ fn privacy_section(app: &App) -> Section {
     let linked = app.is_linked();
     let android_pairing_on = app.settings.gb.view_once_android_pairing;
     s.row(
-        "Pareamento compatível com visualização única (modo Android)",
-        "Define o perfil nativo Android (UserAgent.platform = ANDROID) no handshake de registro para que o servidor do WhatsApp entregue as chaves de mídia de visualização única ao vivo. Exige desvincular e ler o QR Code novamente.",
+        "Pareamento compatível com visualização única (modo móvel)",
+        "Define um perfil móvel (Android, iOS ou Business) no handshake de registro para que o servidor do WhatsApp entregue chaves de visualização única ao vivo. Exige desvincular e ler o QR Code novamente.",
         move |ui, app| {
             gb_switch(
                 ui,
@@ -182,15 +182,24 @@ fn privacy_section(app: &App) -> Section {
 
     if android_pairing_on {
         s.row(
-            "Conta WhatsApp Business (perfil SMB Android)",
-            "Ative se o celular principal usa WhatsApp Business (usa UserAgent.platform = SMB_ANDROID com web_info no registro). Exige desvincular e parear novamente se alterado após o pareamento.",
+            "Perfil de pareamento (visualização única)",
+            "Escolha o perfil de registro usado ao gerar um novo QR Code. Alterar após o pareamento exige desvincular e parear novamente.",
             |ui, app| {
-                gb_switch(
-                    ui,
-                    app,
-                    |g| g.view_once_android_business,
-                    |g, v| g.view_once_android_business = v,
-                );
+                let current = app.settings.gb.effective_view_once_pairing_profile();
+                egui::ComboBox::from_id_salt("gb-view-once-pairing-profile")
+                    .selected_text(current.label())
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for profile in crate::gb::ViewOncePairingProfile::ALL {
+                            let resp = ui
+                                .selectable_label(current == profile, profile.label())
+                                .on_hover_text(profile.hint());
+                            if resp.clicked() && current != profile {
+                                app.settings.gb.set_view_once_pairing_profile(profile);
+                                app.actions.push(Action::GbSyncSettings);
+                            }
+                        }
+                    });
             },
         );
     }

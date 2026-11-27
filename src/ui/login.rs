@@ -179,32 +179,48 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
             let cb = ui
                 .checkbox(
                     &mut android_pairing,
-                    egui::RichText::new("Pareamento compatível com visualização única (modo Android)")
+                    egui::RichText::new("Pareamento compatível com visualização única")
                         .font(theme::regular(12.0))
                         .color(palette.secondary),
                 )
                 .on_hover_text(
-                    "Define o perfil nativo Android (UserAgent.platform = ANDROID) no registro para que o servidor do WhatsApp entregue chaves de visualização única ao vivo.",
+                    "Define um perfil móvel (Android, iOS ou Business) no registro para que o servidor do WhatsApp entregue chaves de visualização única ao vivo.",
                 );
             if cb.changed() {
                 app.settings.gb.view_once_android_pairing = android_pairing;
                 app.actions.push(Action::GbSyncSettings);
             }
             if app.settings.gb.view_once_android_pairing {
-                let mut android_business = app.settings.gb.view_once_android_business;
-                let biz_cb = ui
-                    .checkbox(
-                        &mut android_business,
-                        egui::RichText::new("Conta WhatsApp Business (perfil SMB Android)")
-                            .font(theme::regular(12.0))
-                            .color(palette.secondary),
-                    )
-                    .on_hover_text(
-                        "Ative esta opção se o celular principal usa WhatsApp Business.",
-                    );
-                if biz_cb.changed() {
-                    app.settings.gb.view_once_android_business = android_business;
-                    app.actions.push(Action::GbSyncSettings);
+                let current = app.settings.gb.effective_view_once_pairing_profile();
+                let rows = [
+                    [
+                        crate::gb::ViewOncePairingProfile::AndroidBaileys,
+                        crate::gb::ViewOncePairingProfile::AndroidWeb,
+                    ],
+                    [
+                        crate::gb::ViewOncePairingProfile::Ios,
+                        crate::gb::ViewOncePairingProfile::Business,
+                    ],
+                ];
+                for row in rows {
+                    let gap = 6.0;
+                    let width = theme::soft_button_width(ui, row[0].label(), false)
+                        + gap
+                        + theme::soft_button_width(ui, row[1].label(), false);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
+                        for profile in row {
+                            let selected = current == profile;
+                            let resp =
+                                theme::soft_button(ui, &palette, None, profile.label(), selected)
+                                    .on_hover_text(profile.hint());
+                            if resp.clicked() && !selected {
+                                app.settings.gb.set_view_once_pairing_profile(profile);
+                                app.actions.push(Action::GbSyncSettings);
+                            }
+                        }
+                    });
                 }
             }
         }

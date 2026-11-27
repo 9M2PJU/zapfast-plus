@@ -602,20 +602,40 @@ const PIN_SECS: i64 = 7 * 24 * 60 * 60;
 /// turns on `enable_web_group_calling` for the account, and a group offer from
 /// a device it is off for is refused with 427 ("group call not enabled"). Two
 /// flags, no personal data; asked like the pin limit, for want of an event.
-fn spawn_calling_gate_log(client: Arc<Client>) {
+fn spawn_calling_gate_log(client: &Arc<Client>) {
+    let shutdown = client.shutdown_signal();
+    let weak = Arc::downgrade(client);
     tokio::spawn(async move {
+        let cancelled = whatsapp_rust::wacore::runtime::wait_for_shutdown(&shutdown);
+        tokio::pin!(cancelled);
         for _ in 0..30 {
-            let calling = client
-                .ab_prop_enabled(abprops::web::ENABLE_WEB_CALLING)
-                .await;
-            let group = client
-                .ab_prop_enabled(abprops::web::ENABLE_WEB_GROUP_CALLING)
-                .await;
+            let Some(client) = weak.upgrade() else {
+                return;
+            };
+            let flags = async {
+                let calling = client
+                    .ab_prop_enabled(abprops::web::ENABLE_WEB_CALLING)
+                    .await;
+                let group = client
+                    .ab_prop_enabled(abprops::web::ENABLE_WEB_GROUP_CALLING)
+                    .await;
+                (calling, group)
+            };
+            let (calling, group) = tokio::select! {
+                biased;
+                _ = &mut cancelled => return,
+                res = flags => res,
+            };
+            drop(client);
             if let (Some(calling), Some(group)) = (calling, group) {
                 log::info!("[CALL] web calling enabled={calling} group calling enabled={group}");
                 return;
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::select! {
+                biased;
+                _ = &mut cancelled => return,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
         }
         log::info!("[CALL] web calling flags never arrived");
     });
@@ -624,16 +644,26 @@ fn spawn_calling_gate_log(client: Arc<Client>) {
 /// Reports how many chats this account may pin. The AB props arrive shortly
 /// after connecting and there is no event for them, so this polls briefly.
 fn spawn_pin_limit_check(
-    client: Arc<Client>,
+    client: &Arc<Client>,
     events: std::sync::mpsc::Sender<Event>,
     waker: Waker,
 ) {
+    let shutdown = client.shutdown_signal();
+    let weak = Arc::downgrade(client);
     tokio::spawn(async move {
+        let cancelled = whatsapp_rust::wacore::runtime::wait_for_shutdown(&shutdown);
+        tokio::pin!(cancelled);
         for _ in 0..30 {
-            if let Some(plus) = client
-                .ab_prop_enabled(abprops::web::AURA_PINNED_CHATS_BENEFIT_ACTIVE)
-                .await
-            {
+            let Some(client) = weak.upgrade() else {
+                return;
+            };
+            let plus = tokio::select! {
+                biased;
+                _ = &mut cancelled => return,
+                res = client.ab_prop_enabled(abprops::web::AURA_PINNED_CHATS_BENEFIT_ACTIVE) => res,
+            };
+            drop(client);
+            if let Some(plus) = plus {
                 let limit = if plus {
                     PLUS_PINNED_CHATS
                 } else {
@@ -643,7 +673,11 @@ fn spawn_pin_limit_check(
                 waker.wake();
                 return;
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::select! {
+                biased;
+                _ = &mut cancelled => return,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
         }
     });
 }
@@ -815,53 +849,125 @@ fn app_version() -> wa::device_props::AppVersion {
     }
 }
 
+/// Baileys / `@neoxr/baileys` companion `DeviceProps.version` (`10.15.7`).
+fn baileys_app_version() -> wa::device_props::AppVersion {
+    let mut proto = wa::device_props::AppVersion::default();
+    proto.primary = Some(10);
+    proto.secondary = Some(15);
+    proto.tertiary = Some(7);
+    proto
+}
+
 /// Device properties sent during registration/pairing.
-/// Works alongside [`client_profile_for_pairing`]: when `android_pairing` is
-/// enabled, advertises `os = "Android"` and `PlatformType::ANDROID_PHONE`
-/// (`whatsapp-rust` keeps the QR/pair-code `companion_platform_id` on `'1'`
-/// automatically).
-fn device_props_override(android_pairing: bool) -> DevicePropsOverride {
-    if android_pairing {
-        DevicePropsOverride::new()
-            .with_os("Android")
-            .with_version(app_version())
-            .with_platform_type(wa::device_props::PlatformType::ANDROID_PHONE)
-    } else {
-        DevicePropsOverride::new()
+/// Works alongside [`client_profile_for_pairing`]: selects the exact `DeviceProps`
+/// shape for each [`crate::gb::ViewOncePairingProfile`] when View-Once pairing
+/// compatibility is enabled, keeping `Business` byte-for-byte identical to the
+/// verified `SMB_ANDROID` flow.
+fn device_props_override(
+    android_pairing: bool,
+    profile: crate::gb::ViewOncePairingProfile,
+) -> DevicePropsOverride {
+    use crate::gb::ViewOncePairingProfile as Profile;
+    use whatsapp_rust::wacore::store::device::default_history_sync_config;
+
+    if !android_pairing {
+        return DevicePropsOverride::new()
             .with_os(device_name())
             .with_version(app_version())
-            .with_platform_type(wa::device_props::PlatformType::DESKTOP)
+            .with_platform_type(wa::device_props::PlatformType::DESKTOP);
+    }
+
+    match profile {
+        Profile::AndroidBaileys => {
+            let mut history = default_history_sync_config();
+            history.storage_quota_mb = Some(10240);
+            history.support_call_log_history = Some(false);
+            history.support_group_history = Some(false);
+            history.support_manus_history = None;
+            history.support_hatch_history = None;
+            DevicePropsOverride::new()
+                .with_os("13")
+                .with_version(baileys_app_version())
+                .with_platform_type(wa::device_props::PlatformType::ANDROID_PHONE)
+                .with_require_full_sync(true)
+                .with_history_sync_config(history)
+        }
+        Profile::AndroidWeb | Profile::Ios => {
+            let mut history = default_history_sync_config();
+            history.storage_quota_mb = Some(10240);
+            DevicePropsOverride::new()
+                .with_os("Mac OS")
+                .with_version(baileys_app_version())
+                .with_platform_type(wa::device_props::PlatformType::CHROME)
+                .with_require_full_sync(true)
+                .with_history_sync_config(history)
+        }
+        Profile::Business => DevicePropsOverride::new()
+            .with_os("Android")
+            .with_version(app_version())
+            .with_platform_type(wa::device_props::PlatformType::ANDROID_PHONE),
     }
 }
 
 /// Noise-handshake `ClientProfile` override applied before `bot.spawn()`.
 /// WhatsApp gates live View-Once `<enc>` delivery on `ClientPayload.user_agent.platform`
-/// recorded at registration time (`Platform::ANDROID` for standard WhatsApp,
-/// `Platform::SMB_ANDROID` for WhatsApp Business).
-///
-/// Both modes start from [`ClientProfile::web`] (`device = "Desktop"`,
-/// `passive_login = false`). WhatsApp Business (`SMB_ANDROID`) requires
-/// `WebInfo = WEB_BROWSER` (`include_web_info = true`), whereas standard
-/// WhatsApp (`ANDROID`) matches Baileys `Browsers.android("13")` by sending
-/// `os_version = "0.1"` and omitting `web_info` (`include_web_info = false`).
+/// recorded at registration time.
 fn client_profile_for_pairing(
     android_pairing: bool,
-    business: bool,
+    profile: crate::gb::ViewOncePairingProfile,
 ) -> Option<whatsapp_rust::wacore::client_profile::ClientProfile> {
+    use crate::gb::ViewOncePairingProfile as Profile;
     use whatsapp_rust::wacore::client_profile::ClientProfile;
+
     if !android_pairing {
         return None;
     }
-    let mut profile = ClientProfile::web();
-    if business {
-        profile.user_agent_platform = wa::client_payload::user_agent::Platform::SMB_ANDROID;
-        profile.include_web_info = true;
-    } else {
-        profile.user_agent_platform = wa::client_payload::user_agent::Platform::ANDROID;
-        profile.os_version = "0.1".to_owned();
-        profile.include_web_info = false;
+    let mut out = ClientProfile::web();
+    match profile {
+        Profile::AndroidBaileys => {
+            out.user_agent_platform = wa::client_payload::user_agent::Platform::ANDROID;
+            out.os_version = "0.1".to_owned();
+            out.include_web_info = false;
+            out.passive_login = true;
+        }
+        Profile::AndroidWeb => {
+            out.user_agent_platform = wa::client_payload::user_agent::Platform::ANDROID;
+            out.include_web_info = true;
+            out.passive_login = true;
+        }
+        Profile::Ios => {
+            out.user_agent_platform = wa::client_payload::user_agent::Platform::IOS;
+            out.include_web_info = true;
+            out.passive_login = true;
+        }
+        Profile::Business => {
+            out.user_agent_platform = wa::client_payload::user_agent::Platform::SMB_ANDROID;
+            out.include_web_info = true;
+            out.passive_login = false;
+        }
     }
-    Some(profile)
+    Some(out)
+}
+
+/// Builds the QR payload displayed on the login screen.
+/// Keeps the native camera deep-link prefix and rewrites the trailing `,1`
+/// companion client type to `,9` (`OTHER_WEB_CLIENT`) when the `AndroidBaileys`
+/// profile is active, matching Baileys `Browsers.android('13')`.
+fn format_pairing_qr(
+    code: &str,
+    android_pairing: bool,
+    profile: crate::gb::ViewOncePairingProfile,
+) -> String {
+    let rewritten = if android_pairing
+        && profile == crate::gb::ViewOncePairingProfile::AndroidBaileys
+        && code.matches(',').count() >= 4
+        && let Some(prefix) = code.strip_suffix(",1")
+    {
+        format!("{prefix},9")
+    } else {
+        code.to_owned()
+    };
+    format!("{NATIVE_CAMERA_DEEP_LINK_PREFIX}{rewritten}")
 }
 
 /// Privacy-safe allowlist for the primary platform tag reported in `pair-success`
@@ -878,6 +984,23 @@ fn pair_platform_label(platform: &str) -> &'static str {
     }
 }
 
+fn allowlisted_numeric_code(raw: Option<std::borrow::Cow<'_, str>>) -> String {
+    raw.filter(|value| {
+        !value.is_empty() && value.len() <= 4 && value.bytes().all(|b| b.is_ascii_digit())
+    })
+    .map(std::borrow::Cow::into_owned)
+    .unwrap_or_else(|| "none".to_owned())
+}
+
+fn allowlisted_conflict_type(raw: Option<&str>) -> &'static str {
+    match raw {
+        None | Some("") => "none",
+        Some("device_removed") => "device_removed",
+        Some("replaced") => "replaced",
+        Some(_) => "other",
+    }
+}
+
 /// Privacy-safe summary of a `LoggedOut` event's wire stanza (no JIDs, tokens,
 /// or free-form server text).
 fn logged_out_log_fields(
@@ -891,24 +1014,76 @@ fn logged_out_log_fields(
         "failure" => "failure",
         _ => "other",
     };
-    let code = raw
-        .attrs()
-        .optional_string("code")
-        .or_else(|| raw.attrs().optional_string("reason"))
-        .filter(|value| !value.is_empty() && value.len() <= 4 && value.bytes().all(|b| b.is_ascii_digit()))
-        .map(std::borrow::Cow::into_owned)
-        .unwrap_or_else(|| "none".to_owned());
-    let conflict = match raw
-        .get_optional_child("conflict")
-        .and_then(|node| node.attrs().optional_string("type"))
-        .as_deref()
-    {
-        None | Some("") => "none",
-        Some("device_removed") => "device_removed",
-        Some("replaced") => "replaced",
-        Some(_) => "other",
-    };
+    let code = allowlisted_numeric_code(
+        raw.attrs()
+            .optional_string("code")
+            .or_else(|| raw.attrs().optional_string("reason")),
+    );
+    let conflict = allowlisted_conflict_type(
+        raw.get_optional_child("conflict")
+            .and_then(|node| node.attrs().optional_string("type"))
+            .as_deref(),
+    );
     (tag, code, conflict)
+}
+
+/// Privacy-safe pairing X-ray summary for raw stanzas received before first
+/// `Event::Connected`. Never prints JIDs, phone numbers, keys, bytes, or
+/// untrusted strings.
+fn pairing_raw_node_summary(
+    node: &whatsapp_rust::wacore_binary::NodeRef<'_>,
+) -> Option<String> {
+    match node.tag.as_ref() {
+        "stream:error" => {
+            let code = allowlisted_numeric_code(node.attrs().optional_string("code"));
+            let conflict = allowlisted_conflict_type(
+                node.get_optional_child("conflict")
+                    .and_then(|child| child.attrs().optional_string("type"))
+                    .as_deref(),
+            );
+            Some(format!(
+                "link: raw <stream:error> (code={code}, conflict={conflict})"
+            ))
+        }
+        "failure" => {
+            let reason = allowlisted_numeric_code(node.attrs().optional_string("reason"));
+            Some(format!("link: raw <failure> (reason={reason})"))
+        }
+        "success" => Some("link: raw <success> received".to_owned()),
+        "iq" => {
+            let pair_success = node.get_optional_child("pair-success")?;
+            const ALLOWED: [&str; 7] = [
+                "encryption-metadata",
+                "client-props",
+                "jurisdiction",
+                "device-identity",
+                "platform",
+                "biz",
+                "device",
+            ];
+            let mut present: Vec<&'static str> = Vec::new();
+            for tag in ALLOWED {
+                if pair_success.get_optional_child(tag).is_some() {
+                    present.push(tag);
+                }
+            }
+            if pair_success
+                .children()
+                .is_some_and(|children| children.iter().any(|c| !ALLOWED.contains(&c.tag.as_ref())))
+            {
+                present.push("other");
+            }
+            let children = if present.is_empty() {
+                "none".to_owned()
+            } else {
+                present.join(",")
+            };
+            Some(format!(
+                "link: raw <iq><pair-success> (children={children})"
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// Stable sticker hash across messages and the phone's recent list.
@@ -1108,6 +1283,7 @@ pub async fn run(
         archive,
         client: None,
         handle: None,
+        pairing_raw_lease: None,
         call: None,
         phone_only_calls: Vec::new(),
         call_devices: crate::calls::DeviceList::default(),
@@ -1666,6 +1842,9 @@ struct Worker {
     archive: Archive,
     client: Option<Arc<Client>>,
     handle: Option<BotHandle>,
+    /// Raw-node forwarding lease held only while an unlinked session is pairing,
+    /// dropped on first `Event::Connected` and in `stop_bot()` for zero runtime overhead.
+    pairing_raw_lease: Option<whatsapp_rust::RawNodeLease>,
     wa_sender: mpsc::UnboundedSender<RuntimeEvent>,
     me_pn: Option<String>,
     me_lid: Option<String>,
@@ -3363,7 +3542,10 @@ impl Worker {
         };
         let bot = builder
             // WhatsApp reads the linked-device name, version, and icon at pairing.
-            .with_device_props(device_props_override(self.gb.view_once_android_pairing))
+            .with_device_props(device_props_override(
+                self.gb.view_once_android_pairing,
+                self.gb.view_once_pairing_profile,
+            ))
             .with_event_handler(UiEvents {
                 sender,
                 generation: self.privacy_generation,
@@ -3373,17 +3555,22 @@ impl Worker {
             .await;
         match bot {
             Ok(bot) => {
+                let client = bot.client();
                 if let Some(profile) = client_profile_for_pairing(
                     self.gb.view_once_android_pairing,
-                    self.gb.view_once_android_business,
+                    self.gb.view_once_pairing_profile,
                 ) {
                     log::info!(
-                        "applying client profile for view-once compatibility (business={}, web_info={})",
-                        self.gb.view_once_android_business,
-                        profile.include_web_info
+                        "applying client profile for view-once compatibility (profile={}, web_info={}, passive_login={})",
+                        self.gb.view_once_pairing_profile.log_name(),
+                        profile.include_web_info,
+                        profile.passive_login
                     );
-                    bot.client().set_client_profile(profile).await;
+                    client.set_client_profile(profile).await;
                 }
+                let unlinked = client.pn().is_none() && client.lid().is_none();
+                self.pairing_raw_lease = unlinked.then(|| client.acquire_raw_node_forwarding());
+                drop(client);
                 let handle = bot.spawn();
                 self.client = Some(handle.client());
                 self.handle = Some(handle);
@@ -3666,6 +3853,12 @@ impl Worker {
 
     async fn stop_bot(&mut self) {
         self.blocklist.invalidate();
+        self.pairing_raw_lease = None;
+        let released = self
+            .client
+            .as_ref()
+            .map(|c| c.store_release())
+            .or_else(|| self.handle.as_ref().map(|h| h.client().store_release()));
         self.client = None;
         // A batch still going belongs to the session that was sending it, and
         // every send is its own task: one can report its tick after this
@@ -3684,6 +3877,13 @@ impl Worker {
                 .is_err()
         {
             log::warn!("the WhatsApp connection did not stop in time");
+        }
+        if let Some(released) = released
+            && tokio::time::timeout(Duration::from_secs(5), released.wait())
+                .await
+                .is_err()
+        {
+            log::warn!("the WhatsApp device store did not release in time");
         }
     }
 
@@ -4310,7 +4510,11 @@ impl Worker {
             }
             E::PairingQrCode(qr) => {
                 // The prefix lets the phone camera open WhatsApp at Linked devices.
-                self.qr = Some(format!("{NATIVE_CAMERA_DEEP_LINK_PREFIX}{}", qr.code));
+                self.qr = Some(format_pairing_qr(
+                    &qr.code,
+                    self.gb.view_once_android_pairing,
+                    self.gb.view_once_pairing_profile,
+                ));
                 let status = self.unlinked();
                 self.set_status(status);
             }
@@ -4368,6 +4572,7 @@ impl Worker {
                 );
             }
             E::Connected(_) => {
+                self.pairing_raw_lease = None;
                 let (pn, lid, name) = match &self.client {
                     Some(client) => (client.pn(), client.lid(), Some(client.push_name())),
                     None => (None, None, None),
@@ -4399,67 +4604,87 @@ impl Worker {
                     self.presence_in_flight = false;
                     self.presence_refresh_pending = false;
                     self.announce_presence(self.online_wanted);
-                    spawn_pin_limit_check(client.clone(), self.events.clone(), self.waker.clone());
-                    spawn_calling_gate_log(client.clone());
+                    spawn_pin_limit_check(&client, self.events.clone(), self.waker.clone());
+                    spawn_calling_gate_log(&client);
                     let channels = self.commands.clone();
                     let followed = client.clone();
+                    let followed_shutdown = followed.shutdown_signal();
                     self.channel_list_generation = self.channel_list_generation.wrapping_add(1);
                     let generation = self.channel_list_generation;
                     tokio::spawn(async move {
-                        // A channel's Mute lives on the channel, not in the
-                        // chat's app state, so read it from the server.
-                        match followed.newsletter().list_subscribed().await {
-                            Ok(list) => {
-                                let pictures = list
-                                    .iter()
-                                    .map(|channel| {
-                                        (
-                                            channel.jid.to_string(),
-                                            super::ChannelPicture::of(channel),
-                                        )
-                                    })
-                                    .collect();
-                                // History sync often carries no channel name,
-                                // which leaves only the bare id to show. Every
-                                // id goes, named or not: the list is also what
-                                // tells a followed channel from a stale one.
-                                let names = list
-                                    .iter()
-                                    .map(|channel| (channel.jid.to_string(), channel.name.clone()))
-                                    .collect();
-                                let mutes = list
-                                    .into_iter()
-                                    .filter_map(|channel| {
-                                        Some((channel.jid.to_string(), channel.muted?))
-                                    })
-                                    .collect();
-                                let _ = channels.send(Command::ChannelNames { generation, names });
-                                let _ = channels.send(Command::ChannelMutes(mutes));
-                                let _ = channels.send(Command::ChannelPictures(Some(pictures)));
+                        let work = async move {
+                            // A channel's Mute lives on the channel, not in the
+                            // chat's app state, so read it from the server.
+                            match followed.newsletter().list_subscribed().await {
+                                Ok(list) => {
+                                    let pictures = list
+                                        .iter()
+                                        .map(|channel| {
+                                            (
+                                                channel.jid.to_string(),
+                                                super::ChannelPicture::of(channel),
+                                            )
+                                        })
+                                        .collect();
+                                    // History sync often carries no channel name,
+                                    // which leaves only the bare id to show. Every
+                                    // id goes, named or not: the list is also what
+                                    // tells a followed channel from a stale one.
+                                    let names = list
+                                        .iter()
+                                        .map(|channel| {
+                                            (channel.jid.to_string(), channel.name.clone())
+                                        })
+                                        .collect();
+                                    let mutes = list
+                                        .into_iter()
+                                        .filter_map(|channel| {
+                                            Some((channel.jid.to_string(), channel.muted?))
+                                        })
+                                        .collect();
+                                    let _ =
+                                        channels.send(Command::ChannelNames { generation, names });
+                                    let _ = channels.send(Command::ChannelMutes(mutes));
+                                    let _ =
+                                        channels.send(Command::ChannelPictures(Some(pictures)));
+                                }
+                                Err(error) => {
+                                    log::debug!("followed channels not listed: {error}");
+                                    let _ = channels.send(Command::ChannelPictures(None));
+                                }
                             }
-                            Err(error) => {
-                                log::debug!("followed channels not listed: {error}");
-                                let _ = channels.send(Command::ChannelPictures(None));
-                            }
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = whatsapp_rust::wacore::runtime::wait_for_shutdown(&followed_shutdown) => {}
+                            _ = work => {}
                         }
                     });
+                    let privacy_shutdown = client.shutdown_signal();
                     tokio::spawn(async move {
-                        publish_account_privacy(&client, &commands).await;
-                        if let Some(me) = me {
-                            match client
-                                .contacts()
-                                .get_user_info(std::slice::from_ref(&me))
-                                .await
-                            {
-                                Ok(info) => {
-                                    let about = info
-                                        .get(&me)
-                                        .and_then(|info| info.status.clone())
-                                        .filter(|about| !about.is_empty());
-                                    let _ = commands.send(Command::MeInfo { about });
+                        let work = async move {
+                            publish_account_privacy(&client, &commands).await;
+                            if let Some(me) = me {
+                                match client
+                                    .contacts()
+                                    .get_user_info(std::slice::from_ref(&me))
+                                    .await
+                                {
+                                    Ok(info) => {
+                                        let about = info
+                                            .get(&me)
+                                            .and_then(|info| info.status.clone())
+                                            .filter(|about| !about.is_empty());
+                                        let _ = commands.send(Command::MeInfo { about });
+                                    }
+                                    Err(error) => log::debug!("own info not fetched: {error}"),
                                 }
-                                Err(error) => log::debug!("own info not fetched: {error}"),
                             }
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = whatsapp_rust::wacore::runtime::wait_for_shutdown(&privacy_shutdown) => {}
+                            _ = work => {}
                         }
                     });
                 }
@@ -4856,6 +5081,13 @@ impl Worker {
             }
             E::OfflineSyncCompleted(_) => self.emit_chats(),
             E::ServerAck(ack) => self.server_ack(ack),
+            E::RawNode(node) => {
+                if self.pairing_raw_lease.is_some()
+                    && let Some(summary) = pairing_raw_node_summary(node.get())
+                {
+                    log::info!("{summary}");
+                }
+            }
             _ => {}
         }
     }
@@ -6363,9 +6595,9 @@ impl Worker {
         self.archive_list_message(list, row, None, push_name.as_deref(), false);
         if unavailable == wa_events::UnavailableType::ViewOnce {
             log::info!(
-                "view-once unavailable stub received (android_pairing={}, business={})",
+                "view-once unavailable stub received (android_pairing={}, profile={})",
                 self.gb.view_once_android_pairing,
-                self.gb.view_once_android_business
+                self.gb.view_once_pairing_profile.log_name()
             );
         }
         if from_me {
@@ -8995,12 +9227,16 @@ impl Worker {
                 let prev_preserve_view_once = self.gb.preserve_view_once;
                 let prev_android_pairing = self.gb.view_once_android_pairing;
                 let prev_android_business = self.gb.view_once_android_business;
+                let prev_pairing_profile = self.gb.view_once_pairing_profile;
                 self.gb = cfg;
                 if !prev_preserve_view_once && self.gb.preserve_view_once {
                     self.upgrade_archived_view_once();
                 }
-                if (prev_android_pairing != self.gb.view_once_android_pairing
-                    || prev_android_business != self.gb.view_once_android_business)
+                let pairing_changed = prev_android_pairing != self.gb.view_once_android_pairing
+                    || (self.gb.view_once_android_pairing
+                        && (prev_pairing_profile != self.gb.view_once_pairing_profile
+                            || prev_android_business != self.gb.view_once_android_business));
+                if pairing_changed
                     && self.handle.is_some()
                     && self.me_pn.is_none()
                     && self.me_lid.is_none()
@@ -18682,60 +18918,84 @@ mod tests {
     }
 
     #[test]
-    fn view_once_device_props_override_chooses_android_phone_or_desktop() {
-        let desktop = device_props_override(false);
+    fn view_once_device_props_override_covers_all_pairing_profiles() {
+        use crate::gb::ViewOncePairingProfile as Profile;
+        use whatsapp_rust::wacore::store::device::default_history_sync_config;
+
+        let desktop = device_props_override(false, Profile::AndroidBaileys);
         assert_eq!(desktop.os.as_deref(), Some(device_name().as_str()));
         assert_eq!(
             desktop.platform_type,
             Some(wa::device_props::PlatformType::DESKTOP)
         );
         assert_eq!(desktop.version, Some(app_version()));
+        assert_eq!(desktop.require_full_sync, None);
+        assert!(desktop.history_sync_config.is_none());
 
-        let android = device_props_override(true);
-        assert_eq!(android.os.as_deref(), Some("Android"));
+        let baileys = device_props_override(true, Profile::AndroidBaileys);
+        assert_eq!(baileys.os.as_deref(), Some("13"));
+        assert_eq!(baileys.version, Some(baileys_app_version()));
         assert_eq!(
-            android.platform_type,
+            baileys.platform_type,
             Some(wa::device_props::PlatformType::ANDROID_PHONE)
         );
-        assert_eq!(android.version, Some(app_version()));
+        assert_eq!(baileys.require_full_sync, Some(true));
+        let baileys_hist = baileys.history_sync_config.expect("baileys history config");
+        assert_eq!(baileys_hist.storage_quota_mb, Some(10240));
+        assert_eq!(baileys_hist.support_call_log_history, Some(false));
+        assert_eq!(baileys_hist.support_group_history, Some(false));
+        assert_eq!(baileys_hist.support_manus_history, None);
+        assert_eq!(baileys_hist.support_hatch_history, None);
+        assert_eq!(baileys_hist.inline_initial_payload_in_e2_ee_msg, Some(true));
+
+        for profile in [Profile::AndroidWeb, Profile::Ios] {
+            let props = device_props_override(true, profile);
+            assert_eq!(props.os.as_deref(), Some("Mac OS"));
+            assert_eq!(props.version, Some(baileys_app_version()));
+            assert_eq!(
+                props.platform_type,
+                Some(wa::device_props::PlatformType::CHROME)
+            );
+            assert_eq!(props.require_full_sync, Some(true));
+            let hist = props.history_sync_config.expect("history config");
+            let mut expected = default_history_sync_config();
+            expected.storage_quota_mb = Some(10240);
+            assert_eq!(hist, expected);
+        }
+
+        // Business MUST stay byte-for-byte identical to the verified working SMB_ANDROID override.
+        let biz = device_props_override(true, Profile::Business);
+        assert_eq!(biz.os.as_deref(), Some("Android"));
+        assert_eq!(
+            biz.platform_type,
+            Some(wa::device_props::PlatformType::ANDROID_PHONE)
+        );
+        assert_eq!(biz.version, Some(app_version()));
+        assert_eq!(biz.require_full_sync, None);
+        assert!(biz.history_sync_config.is_none());
     }
 
     #[test]
-    fn view_once_client_profile_and_registration_payload_cover_web_android_and_business() {
+    fn view_once_client_profile_and_payloads_cover_all_four_profiles() {
+        use crate::gb::ViewOncePairingProfile as Profile;
         use whatsapp_rust::wacore::client_profile::{ClientProfile, WebSubPlatform};
-        use whatsapp_rust::wacore::store::Device;
+        use whatsapp_rust::wacore::store::{Device, device::default_history_sync_config};
 
         let web_defaults = ClientProfile::web();
-        assert!(client_profile_for_pairing(false, false).is_none());
-        assert!(client_profile_for_pairing(false, true).is_none());
+        for profile in Profile::ALL {
+            assert!(client_profile_for_pairing(false, profile).is_none());
+        }
 
-        let std_profile = client_profile_for_pairing(true, false).expect("android profile");
-        assert_eq!(
-            std_profile.user_agent_platform,
-            wa::client_payload::user_agent::Platform::ANDROID
-        );
-        assert!(!std_profile.include_web_info);
-        assert_eq!(std_profile.device, web_defaults.device);
-        assert_eq!(std_profile.os_version, "0.1");
-        assert_eq!(std_profile.passive_login, web_defaults.passive_login);
-
-        let biz_profile = client_profile_for_pairing(true, true).expect("smb android profile");
-        assert_eq!(
-            biz_profile.user_agent_platform,
-            wa::client_payload::user_agent::Platform::SMB_ANDROID
-        );
-        assert!(biz_profile.include_web_info);
-        assert_eq!(biz_profile.web_sub_platform, WebSubPlatform::WEB_BROWSER);
-        assert_eq!(biz_profile.device, web_defaults.device);
-        assert_eq!(biz_profile.os_version, web_defaults.os_version);
-
-        let reg_payload = |android_pairing: bool, business: bool| {
+        let build_device = |android_pairing: bool, profile: Profile, logged_in: bool| {
             let mut device = Device::new();
-            device.set_device_props(device_props_override(android_pairing));
-            if let Some(profile) = client_profile_for_pairing(android_pairing, business) {
-                device.set_client_profile(profile);
+            device.set_device_props(device_props_override(android_pairing, profile));
+            if let Some(cp) = client_profile_for_pairing(android_pairing, profile) {
+                device.set_client_profile(cp);
             }
-            device.get_client_payload()
+            if logged_in {
+                device.pn = Some("5511999999999:12@s.whatsapp.net".parse().unwrap());
+            }
+            device
         };
 
         let decode_props = |payload: &wa::ClientPayload| {
@@ -18747,64 +19007,473 @@ mod tests {
             wa::DeviceProps::decode_from_slice(bytes).expect("valid DeviceProps")
         };
 
-        // 1. Default desktop/web registration payload
-        let web_payload = reg_payload(false, false);
+        // 0. Default desktop/web registration + login payloads
+        let web_reg = build_device(false, Profile::AndroidBaileys, false).get_client_payload();
         assert_eq!(
-            web_payload.user_agent.as_option().and_then(|ua| ua.platform),
+            web_reg.user_agent.as_option().and_then(|ua| ua.platform),
             Some(wa::client_payload::user_agent::Platform::WEB)
         );
         assert_eq!(
-            web_payload
+            web_reg
                 .web_info
                 .as_option()
                 .and_then(|info| info.web_sub_platform),
             Some(WebSubPlatform::WEB_BROWSER)
         );
-        let web_props = decode_props(&web_payload);
         assert_eq!(
-            web_props.platform_type,
+            decode_props(&web_reg).platform_type,
             Some(wa::device_props::PlatformType::DESKTOP)
         );
+        let web_login = build_device(false, Profile::AndroidBaileys, true).get_client_payload();
+        assert_eq!(web_login.passive, Some(false));
 
-        // 2. Standard Android View-Once registration payload (Baileys Browsers.android shape)
-        let android_payload = reg_payload(true, false);
-        let android_ua = android_payload.user_agent.as_option().expect("user_agent");
+        // 1. AndroidBaileys (exact Baileys Browsers.android('13') wire shape)
+        let baileys_cp =
+            client_profile_for_pairing(true, Profile::AndroidBaileys).expect("baileys profile");
         assert_eq!(
-            android_ua.platform,
+            baileys_cp.user_agent_platform,
+            wa::client_payload::user_agent::Platform::ANDROID
+        );
+        assert_eq!(baileys_cp.device, web_defaults.device);
+        assert_eq!(baileys_cp.os_version, "0.1");
+        assert!(!baileys_cp.include_web_info);
+        assert!(baileys_cp.passive_login);
+
+        let baileys_reg = build_device(true, Profile::AndroidBaileys, false).get_client_payload();
+        let baileys_ua = baileys_reg.user_agent.as_option().expect("user_agent");
+        assert_eq!(
+            baileys_ua.platform,
             Some(wa::client_payload::user_agent::Platform::ANDROID)
         );
-        assert_eq!(android_ua.device.as_deref(), Some("Desktop"));
-        assert_eq!(android_ua.os_version.as_deref(), Some("0.1"));
-        assert_eq!(android_ua.os_build_number.as_deref(), Some("0.1"));
-        assert!(android_payload.web_info.is_unset());
-        let android_props = decode_props(&android_payload);
-        assert_eq!(android_props.os.as_deref(), Some("Android"));
+        assert_eq!(baileys_ua.device.as_deref(), Some("Desktop"));
+        assert_eq!(baileys_ua.os_version.as_deref(), Some("0.1"));
+        assert_eq!(baileys_ua.os_build_number.as_deref(), Some("0.1"));
+        assert!(baileys_reg.web_info.is_unset());
+        let baileys_props = decode_props(&baileys_reg);
+        assert_eq!(baileys_props.os.as_deref(), Some("13"));
         assert_eq!(
-            android_props.platform_type,
+            baileys_props.version.as_option(),
+            Some(&baileys_app_version())
+        );
+        assert_eq!(
+            baileys_props.platform_type,
             Some(wa::device_props::PlatformType::ANDROID_PHONE)
         );
-
-        // 3. WhatsApp Business SMB Android View-Once registration payload
-        let biz_payload = reg_payload(true, true);
-        let biz_ua = biz_payload.user_agent.as_option().expect("user_agent");
+        assert_eq!(baileys_props.require_full_sync, Some(true));
+        let baileys_hist = baileys_props
+            .history_sync_config
+            .as_option()
+            .expect("history_sync_config");
+        assert_eq!(baileys_hist.storage_quota_mb, Some(10240));
+        assert_eq!(baileys_hist.support_call_log_history, Some(false));
+        assert_eq!(baileys_hist.support_group_history, Some(false));
+        assert_eq!(baileys_hist.support_manus_history, None);
+        assert_eq!(baileys_hist.support_hatch_history, None);
+        let baileys_login = build_device(true, Profile::AndroidBaileys, true).get_client_payload();
         assert_eq!(
-            biz_ua.platform,
-            Some(wa::client_payload::user_agent::Platform::SMB_ANDROID)
+            baileys_login.user_agent.as_option().and_then(|ua| ua.platform),
+            Some(wa::client_payload::user_agent::Platform::ANDROID)
         );
-        assert_eq!(biz_ua.device.as_deref(), Some("Desktop"));
+        assert!(baileys_login.web_info.is_unset());
+        assert_eq!(baileys_login.passive, Some(true));
+
+        // 2. AndroidWeb (@neoxr/baileys Chrome-Android hybrid)
+        let android_web_reg = build_device(true, Profile::AndroidWeb, false).get_client_payload();
+        let android_web_ua = android_web_reg.user_agent.as_option().expect("user_agent");
         assert_eq!(
-            biz_payload
+            android_web_ua.platform,
+            Some(wa::client_payload::user_agent::Platform::ANDROID)
+        );
+        assert_eq!(android_web_ua.os_version.as_deref(), Some("0.1.0"));
+        assert_eq!(
+            android_web_reg
                 .web_info
                 .as_option()
                 .and_then(|info| info.web_sub_platform),
             Some(WebSubPlatform::WEB_BROWSER)
         );
-        let biz_props = decode_props(&biz_payload);
+        let android_web_props = decode_props(&android_web_reg);
+        assert_eq!(android_web_props.os.as_deref(), Some("Mac OS"));
+        assert_eq!(
+            android_web_props.version.as_option(),
+            Some(&baileys_app_version())
+        );
+        assert_eq!(
+            android_web_props.platform_type,
+            Some(wa::device_props::PlatformType::CHROME)
+        );
+        assert_eq!(android_web_props.require_full_sync, Some(true));
+        assert_eq!(
+            android_web_props
+                .history_sync_config
+                .as_option()
+                .and_then(|c| c.storage_quota_mb),
+            Some(10240)
+        );
+        let android_web_login = build_device(true, Profile::AndroidWeb, true).get_client_payload();
+        assert_eq!(
+            android_web_login
+                .user_agent
+                .as_option()
+                .and_then(|ua| ua.platform),
+            Some(wa::client_payload::user_agent::Platform::ANDROID)
+        );
+        assert_eq!(
+            android_web_login
+                .web_info
+                .as_option()
+                .and_then(|info| info.web_sub_platform),
+            Some(WebSubPlatform::WEB_BROWSER)
+        );
+        assert_eq!(android_web_login.passive, Some(true));
+
+        // 3. Ios (@neoxr/baileys iOS hybrid)
+        let ios_reg = build_device(true, Profile::Ios, false).get_client_payload();
+        let ios_ua = ios_reg.user_agent.as_option().expect("user_agent");
+        assert_eq!(
+            ios_ua.platform,
+            Some(wa::client_payload::user_agent::Platform::IOS)
+        );
+        assert_eq!(ios_ua.os_version.as_deref(), Some("0.1.0"));
+        assert_eq!(
+            ios_reg
+                .web_info
+                .as_option()
+                .and_then(|info| info.web_sub_platform),
+            Some(WebSubPlatform::WEB_BROWSER)
+        );
+        let ios_props = decode_props(&ios_reg);
+        assert_eq!(ios_props.os.as_deref(), Some("Mac OS"));
+        assert_eq!(ios_props.version.as_option(), Some(&baileys_app_version()));
+        assert_eq!(
+            ios_props.platform_type,
+            Some(wa::device_props::PlatformType::CHROME)
+        );
+        assert_eq!(ios_props.require_full_sync, Some(true));
+        assert_eq!(
+            ios_props
+                .history_sync_config
+                .as_option()
+                .and_then(|c| c.storage_quota_mb),
+            Some(10240)
+        );
+        let ios_login = build_device(true, Profile::Ios, true).get_client_payload();
+        assert_eq!(
+            ios_login.user_agent.as_option().and_then(|ua| ua.platform),
+            Some(wa::client_payload::user_agent::Platform::IOS)
+        );
+        assert_eq!(
+            ios_login
+                .web_info
+                .as_option()
+                .and_then(|info| info.web_sub_platform),
+            Some(WebSubPlatform::WEB_BROWSER)
+        );
+        assert_eq!(ios_login.passive, Some(true));
+
+        // 4. Business (MUST match legacy working SMB_ANDROID byte-for-byte!)
+        let biz_cp = client_profile_for_pairing(true, Profile::Business).expect("biz profile");
+        assert_eq!(
+            biz_cp.user_agent_platform,
+            wa::client_payload::user_agent::Platform::SMB_ANDROID
+        );
+        assert!(biz_cp.include_web_info);
+        assert_eq!(biz_cp.web_sub_platform, WebSubPlatform::WEB_BROWSER);
+        assert_eq!(biz_cp.device, web_defaults.device);
+        assert_eq!(biz_cp.os_version, web_defaults.os_version);
+        assert!(!biz_cp.passive_login);
+
+        // Compare encoded registration + login payloads against an explicit baseline
+        // device built with the exact previous working business=true settings.
+        let mut baseline_device = build_device(true, Profile::Business, false);
+        let mut new_device = baseline_device.clone();
+        // Reset phone_id to a deterministic value on both to verify byte-for-byte equality.
+        let mut baseline_cp = ClientProfile::web();
+        baseline_cp.user_agent_platform = wa::client_payload::user_agent::Platform::SMB_ANDROID;
+        baseline_cp.include_web_info = true;
+        baseline_cp.phone_id = Some("00000000-0000-4000-8000-000000000000".into());
+        baseline_device.set_device_props(
+            DevicePropsOverride::new()
+                .with_os("Android")
+                .with_version(app_version())
+                .with_platform_type(wa::device_props::PlatformType::ANDROID_PHONE),
+        );
+        baseline_device.set_client_profile(baseline_cp);
+
+        let mut actual_cp = biz_cp;
+        actual_cp.phone_id = Some("00000000-0000-4000-8000-000000000000".into());
+        new_device.set_client_profile(actual_cp);
+
+        let biz_reg_bytes = new_device.get_client_payload().encode_to_vec();
+        let baseline_reg_bytes = baseline_device.get_client_payload().encode_to_vec();
+        assert_eq!(
+            biz_reg_bytes, baseline_reg_bytes,
+            "Business registration payload must stay byte-for-byte identical"
+        );
+        let biz_props = decode_props(&new_device.get_client_payload());
         assert_eq!(biz_props.os.as_deref(), Some("Android"));
+        assert_eq!(biz_props.version.as_option(), Some(&app_version()));
         assert_eq!(
             biz_props.platform_type,
             Some(wa::device_props::PlatformType::ANDROID_PHONE)
         );
+        assert_eq!(biz_props.require_full_sync, Some(false));
+        assert_eq!(
+            biz_props.history_sync_config.as_option(),
+            Some(&default_history_sync_config())
+        );
+
+        baseline_device.pn = Some("5511999999999:12@s.whatsapp.net".parse().unwrap());
+        new_device.pn = Some("5511999999999:12@s.whatsapp.net".parse().unwrap());
+        assert_eq!(
+            new_device.get_client_payload().encode_to_vec(),
+            baseline_device.get_client_payload().encode_to_vec(),
+            "Business login payload must stay byte-for-byte identical"
+        );
+        assert_eq!(new_device.get_client_payload().passive, Some(false));
+    }
+
+    #[tokio::test]
+    async fn view_once_qr_rewrites_trailing_client_type_only_for_android_baileys() {
+        use crate::gb::ViewOncePairingProfile as Profile;
+
+        let simple_qr = "ref,noise,identity,adv,1";
+        let comma_ref_qr = "2@partA,partB,noise,identity,adv,1";
+
+        // AndroidBaileys rewrites trailing `,1` to `,9` and preserves deep-link prefix.
+        assert_eq!(
+            format_pairing_qr(simple_qr, true, Profile::AndroidBaileys),
+            "https://wa.me/settings/linked_devices#ref,noise,identity,adv,9"
+        );
+        assert_eq!(
+            format_pairing_qr(comma_ref_qr, true, Profile::AndroidBaileys),
+            "https://wa.me/settings/linked_devices#2@partA,partB,noise,identity,adv,9"
+        );
+
+        // Disabled mode and all other profiles leave trailing `,1` unchanged.
+        assert_eq!(
+            format_pairing_qr(simple_qr, false, Profile::AndroidBaileys),
+            "https://wa.me/settings/linked_devices#ref,noise,identity,adv,1"
+        );
+        for profile in [Profile::AndroidWeb, Profile::Ios, Profile::Business] {
+            assert_eq!(
+                format_pairing_qr(simple_qr, true, profile),
+                "https://wa.me/settings/linked_devices#ref,noise,identity,adv,1",
+                "profile {profile:?} must keep natural client_type 1"
+            );
+            assert_eq!(
+                format_pairing_qr(comma_ref_qr, true, profile),
+                "https://wa.me/settings/linked_devices#2@partA,partB,noise,identity,adv,1"
+            );
+        }
+
+        // End-to-end check through Worker::handle_wa_event(Event::PairingQrCode).
+        let (mut worker, _events, _inbox, _wa) = super::receipt_tests::worker();
+        worker.gb.view_once_android_pairing = true;
+        worker.gb.view_once_pairing_profile = Profile::AndroidBaileys;
+        let qr = wa_events::PairingQrCode::builder()
+            .code(comma_ref_qr.into())
+            .timeout(std::time::Duration::from_secs(20))
+            .build();
+        worker
+            .handle_wa_event(Arc::new(wa_events::Event::PairingQrCode(qr)))
+            .await;
+        assert_eq!(
+            worker.qr.as_deref(),
+            Some("https://wa.me/settings/linked_devices#2@partA,partB,noise,identity,adv,9")
+        );
+    }
+
+    #[tokio::test]
+    async fn view_once_stop_bot_releases_sqlite_store_and_cancels_post_connect_pollers() {
+        let (mut worker, _events, _inbox, _wa) = super::receipt_tests::worker();
+        let path = worker.dirs.session_db();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create session dir");
+        }
+        let store = device_store::open(&path).await.expect("open session.db");
+        let bot = Bot::builder()
+            .with_backend(store)
+            .with_transport_factory(crate::transport::HappyEyeballsTransportFactory::new())
+            .build()
+            .await
+            .expect("build bot");
+        let client = bot.client();
+        let released = client.store_release();
+        worker.pairing_raw_lease = Some(client.acquire_raw_node_forwarding());
+        // Spawn both post-connect polling tasks that previously pinned Arc<Client> for 60s.
+        spawn_calling_gate_log(&client);
+        spawn_pin_limit_check(&client, worker.events.clone(), worker.waker.clone());
+        // Let both spawned tasks enter their sleep/poll loop.
+        tokio::task::yield_now().await;
+        worker.client = Some(client);
+
+        // Dropping pairing_raw_lease on E::Connected clears the lease cleanly.
+        let mut connected_worker = super::receipt_tests::worker().0;
+        let connected_client = worker.client.as_ref().expect("client").clone();
+        connected_worker.pairing_raw_lease = Some(connected_client.acquire_raw_node_forwarding());
+        connected_worker
+            .handle_wa_event(Arc::new(wa_events::Event::Connected(
+                wa_events::Connected::builder().build(),
+            )))
+            .await;
+        assert!(
+            connected_worker.pairing_raw_lease.is_none(),
+            "pairing raw-node lease must drop on Event::Connected"
+        );
+        drop(connected_client);
+
+        // Shut down the client and drop worker handles via stop_bot().
+        // Notice `bot` holds an Arc<Client> until dropped; shutting down the client
+        // fires shutdown_signal() so pollers exit immediately instead of waiting 60s.
+        let shutdown_client = worker.client.as_ref().expect("client").clone();
+        let _ = shutdown_client.shutdown().await;
+        drop(shutdown_client);
+        drop(bot);
+        worker.stop_bot().await;
+        assert!(worker.pairing_raw_lease.is_none());
+
+        tokio::time::timeout(Duration::from_secs(2), released.wait())
+            .await
+            .expect("SqliteStore must release promptly without 60s poller pin");
+
+        // Unlinking session.db* and immediately reopening must succeed without r2d2 I/O errors.
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut p = path.clone().into_os_string();
+            p.push(suffix);
+            let _ = std::fs::remove_file(p);
+        }
+        let reopened = device_store::open(&path)
+            .await
+            .expect("reopening session.db after teardown must succeed");
+        drop(reopened);
+    }
+
+    #[test]
+    fn view_once_pairing_raw_node_xray_detects_signals_and_redacts_secrets() {
+        use whatsapp_rust::wacore_binary::builder::NodeBuilder;
+
+        // stream:error 515 (expected post-pair restart)
+        let err_515 = NodeBuilder::new("stream:error")
+            .attr("code", "515")
+            .attr("from", "5511999999999@s.whatsapp.net")
+            .build();
+        assert_eq!(
+            pairing_raw_node_summary(&err_515.as_node_ref()).as_deref(),
+            Some("link: raw <stream:error> (code=515, conflict=none)")
+        );
+
+        // stream:error 516 + device_removed conflict
+        let err_516 = NodeBuilder::new("stream:error")
+            .attr("code", "516")
+            .children([NodeBuilder::new("conflict")
+                .attr("type", "device_removed")
+                .build()])
+            .build();
+        assert_eq!(
+            pairing_raw_node_summary(&err_516.as_node_ref()).as_deref(),
+            Some("link: raw <stream:error> (code=516, conflict=device_removed)")
+        );
+
+        // failure 401
+        let fail_401 = NodeBuilder::new("failure")
+            .attr("reason", "401")
+            .attr("location", "secret-edge-host")
+            .build();
+        assert_eq!(
+            pairing_raw_node_summary(&fail_401.as_node_ref()).as_deref(),
+            Some("link: raw <failure> (reason=401)")
+        );
+
+        // success
+        let ok = NodeBuilder::new("success")
+            .attr("t", "1700000000")
+            .attr("lid", "1234567890@lid")
+            .build();
+        assert_eq!(
+            pairing_raw_node_summary(&ok.as_node_ref()).as_deref(),
+            Some("link: raw <success> received")
+        );
+
+        // iq containing pair-success with encryption-metadata + untrusted secret values/tags
+        let pair_iq = NodeBuilder::new("iq")
+            .attr("id", "secret-iq-id")
+            .attr("from", "5511999999999@s.whatsapp.net")
+            .children([NodeBuilder::new("pair-success")
+                .children([
+                    NodeBuilder::new("device-identity")
+                        .bytes(vec![0xAA; 64])
+                        .build(),
+                    NodeBuilder::new("device")
+                        .attr("jid", "5511888888888:12@s.whatsapp.net")
+                        .attr("lid", "987654321@lid")
+                        .build(),
+                    NodeBuilder::new("platform").attr("name", "iphone").build(),
+                    NodeBuilder::new("encryption-metadata")
+                        .attr("token", "TOPSECRET")
+                        .build(),
+                    NodeBuilder::new("client-props").build(),
+                    NodeBuilder::new("jurisdiction").build(),
+                    NodeBuilder::new("biz")
+                        .attr("name", "Secret Biz Name")
+                        .build(),
+                    NodeBuilder::new("untrusted-extra-tag").build(),
+                ])
+                .build()])
+            .build();
+        let summary = pairing_raw_node_summary(&pair_iq.as_node_ref()).expect("pair-success summary");
+        assert_eq!(
+            summary,
+            "link: raw <iq><pair-success> (children=encryption-metadata,client-props,jurisdiction,device-identity,platform,biz,device,other)"
+        );
+        for forbidden in [
+            "5511999999999",
+            "5511888888888",
+            "987654321",
+            "TOPSECRET",
+            "Secret Biz Name",
+            "secret-iq-id",
+            "untrusted-extra-tag",
+        ] {
+            assert!(
+                !summary.contains(forbidden),
+                "summary must never leak {forbidden}: {summary}"
+            );
+        }
+
+        // Untrusted attributes in stream:error / failure are redacted.
+        let evil_err = NodeBuilder::new("stream:error")
+            .attr("code", "5511999999999@s.whatsapp.net")
+            .children([NodeBuilder::new("conflict")
+                .attr("type", "secret_conflict_token")
+                .build()])
+            .build();
+        let evil_summary = pairing_raw_node_summary(&evil_err.as_node_ref()).expect("summary");
+        assert_eq!(
+            evil_summary,
+            "link: raw <stream:error> (code=none, conflict=other)"
+        );
+        assert!(!evil_summary.contains("5511999999999"));
+        assert!(!evil_summary.contains("secret_conflict_token"));
+
+        let evil_fail = NodeBuilder::new("failure")
+            .attr("reason", "12345") // >4 digits rejected
+            .build();
+        assert_eq!(
+            pairing_raw_node_summary(&evil_fail.as_node_ref()).as_deref(),
+            Some("link: raw <failure> (reason=none)")
+        );
+
+        // Regular stanzas (messages, unrelated iq) produce no log line.
+        let msg = NodeBuilder::new("message")
+            .attr("from", "5511999999999@s.whatsapp.net")
+            .build();
+        assert_eq!(pairing_raw_node_summary(&msg.as_node_ref()), None);
+
+        let other_iq = NodeBuilder::new("iq")
+            .children([NodeBuilder::new("ping").build()])
+            .build();
+        assert_eq!(pairing_raw_node_summary(&other_iq.as_node_ref()), None);
     }
 
     #[test]
@@ -21577,6 +22246,7 @@ mod receipt_tests {
             archive: Archive::in_memory().expect("archive"),
             client: None,
             handle: None,
+            pairing_raw_lease: None,
             call: None,
             phone_only_calls: Vec::new(),
             call_devices: crate::calls::DeviceList::default(),

@@ -837,7 +837,14 @@ fn device_props_override(android_pairing: bool) -> DevicePropsOverride {
 /// Noise-handshake `ClientProfile` override applied before `bot.spawn()`.
 /// WhatsApp gates live View-Once `<enc>` delivery on `ClientPayload.user_agent.platform`
 /// recorded at registration time (`Platform::ANDROID` for standard WhatsApp,
-/// `Platform::SMB_ANDROID` with `WebSubPlatform::WEB_BROWSER` for WhatsApp Business).
+/// `Platform::SMB_ANDROID` for WhatsApp Business).
+///
+/// Starts from [`ClientProfile::web`] so the Noise payload keeps the web-companion
+/// shape expected by `wss://web.whatsapp.com/ws/chat` (`device = "Desktop"`,
+/// `os_version = "0.1.0"`, `WebInfo = WEB_BROWSER`, `passive_login = false`) and
+/// changes only `user_agent_platform`. Using raw `ClientProfile::android("13")`
+/// drops `web_info` and switches `device`/`os_version` to `Smartphone`/`13`, which
+/// causes WhatsApp to drop the pairing stream right after `pair-success`.
 fn client_profile_for_pairing(
     android_pairing: bool,
     business: bool,
@@ -846,13 +853,60 @@ fn client_profile_for_pairing(
     if !android_pairing {
         return None;
     }
-    if business {
-        let mut profile = ClientProfile::smb_android("13");
-        profile.include_web_info = true;
-        Some(profile)
+    let mut profile = ClientProfile::web();
+    profile.user_agent_platform = if business {
+        wa::client_payload::user_agent::Platform::SMB_ANDROID
     } else {
-        Some(ClientProfile::android("13"))
+        wa::client_payload::user_agent::Platform::ANDROID
+    };
+    Some(profile)
+}
+
+/// Privacy-safe allowlist for the primary platform tag reported in `pair-success`
+/// / `pair-error` events.
+fn pair_platform_label(platform: &str) -> &'static str {
+    match platform {
+        "" => "none",
+        "android" => "android",
+        "iphone" => "iphone",
+        "smba" => "smba",
+        "smbi" => "smbi",
+        "web" => "web",
+        _ => "other",
     }
+}
+
+/// Privacy-safe summary of a `LoggedOut` event's wire stanza (no JIDs, tokens,
+/// or free-form server text).
+fn logged_out_log_fields(
+    info: &wa_events::LoggedOut,
+) -> (&'static str, String, &'static str) {
+    let Some(raw) = info.raw.as_ref() else {
+        return ("none", "none".to_owned(), "none");
+    };
+    let tag = match raw.tag.as_ref() {
+        "stream:error" => "stream:error",
+        "failure" => "failure",
+        _ => "other",
+    };
+    let code = raw
+        .attrs()
+        .optional_string("code")
+        .or_else(|| raw.attrs().optional_string("reason"))
+        .filter(|value| !value.is_empty() && value.len() <= 4 && value.bytes().all(|b| b.is_ascii_digit()))
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_else(|| "none".to_owned());
+    let conflict = match raw
+        .get_optional_child("conflict")
+        .and_then(|node| node.attrs().optional_string("type"))
+        .as_deref()
+    {
+        None | Some("") => "none",
+        Some("device_removed") => "device_removed",
+        Some("replaced") => "replaced",
+        Some(_) => "other",
+    };
+    (tag, code, conflict)
 }
 
 /// Stable sticker hash across messages and the phone's recent list.
@@ -3322,8 +3376,9 @@ impl Worker {
                     self.gb.view_once_android_business,
                 ) {
                     log::info!(
-                        "applying client profile for view-once compatibility (business={})",
-                        self.gb.view_once_android_business
+                        "applying client profile for view-once compatibility (business={}, web_info={})",
+                        self.gb.view_once_android_business,
+                        profile.include_web_info
                     );
                     bot.client().set_client_profile(profile).await;
                 }
@@ -4294,11 +4349,21 @@ impl Worker {
                 }
             }
             E::PairSuccess(pair) => {
+                log::info!(
+                    "link: pair-success (platform={})",
+                    pair_platform_label(&pair.platform)
+                );
                 self.qr = None;
                 self.pair_code = None;
                 self.pairing_phone = None;
                 self.remember_identity(Some(pair.id.clone()), Some(pair.lid.clone()), None);
                 self.set_status(LinkStatus::Connecting);
+            }
+            E::PairError(pair_error) => {
+                log::warn!(
+                    "link: pair-error (platform={})",
+                    pair_platform_label(&pair_error.platform)
+                );
             }
             E::Connected(_) => {
                 let (pn, lid, name) = match &self.client {
@@ -4404,7 +4469,18 @@ impl Worker {
                     });
                 }
             }
-            E::LoggedOut(_) => self.on_logged_out().await,
+            E::LoggedOut(info) => {
+                let (tag, code, conflict) = logged_out_log_fields(info);
+                log::warn!(
+                    "link: logged out detail (on_connect={}, reason={:?}, tag={}, code={}, conflict={})",
+                    info.on_connect,
+                    info.reason,
+                    tag,
+                    code,
+                    conflict
+                );
+                self.on_logged_out().await;
+            }
             E::ConnectFailure(failure) => {
                 if !failure.reason.is_logged_out() {
                     let detail = failure
@@ -18624,9 +18700,10 @@ mod tests {
 
     #[test]
     fn view_once_client_profile_and_registration_payload_cover_web_android_and_business() {
-        use whatsapp_rust::wacore::client_profile::WebSubPlatform;
+        use whatsapp_rust::wacore::client_profile::{ClientProfile, WebSubPlatform};
         use whatsapp_rust::wacore::store::Device;
 
+        let web_defaults = ClientProfile::web();
         assert!(client_profile_for_pairing(false, false).is_none());
         assert!(client_profile_for_pairing(false, true).is_none());
 
@@ -18635,8 +18712,11 @@ mod tests {
             std_profile.user_agent_platform,
             wa::client_payload::user_agent::Platform::ANDROID
         );
-        assert!(!std_profile.include_web_info);
-        assert_eq!(std_profile.os_version, "13");
+        assert!(std_profile.include_web_info);
+        assert_eq!(std_profile.web_sub_platform, WebSubPlatform::WEB_BROWSER);
+        assert_eq!(std_profile.device, web_defaults.device);
+        assert_eq!(std_profile.os_version, web_defaults.os_version);
+        assert_eq!(std_profile.passive_login, web_defaults.passive_login);
 
         let biz_profile = client_profile_for_pairing(true, true).expect("smb android profile");
         assert_eq!(
@@ -18645,7 +18725,8 @@ mod tests {
         );
         assert!(biz_profile.include_web_info);
         assert_eq!(biz_profile.web_sub_platform, WebSubPlatform::WEB_BROWSER);
-        assert_eq!(biz_profile.os_version, "13");
+        assert_eq!(biz_profile.device, web_defaults.device);
+        assert_eq!(biz_profile.os_version, web_defaults.os_version);
 
         let reg_payload = |android_pairing: bool, business: bool| {
             let mut device = Device::new();
@@ -18684,16 +18765,25 @@ mod tests {
             Some(wa::device_props::PlatformType::DESKTOP)
         );
 
-        // 2. Standard Android View-Once registration payload
+        // 2. Standard Android View-Once registration payload (web-companion shape + Platform::ANDROID)
         let android_payload = reg_payload(true, false);
+        let android_ua = android_payload.user_agent.as_option().expect("user_agent");
         assert_eq!(
-            android_payload
-                .user_agent
-                .as_option()
-                .and_then(|ua| ua.platform),
+            android_ua.platform,
             Some(wa::client_payload::user_agent::Platform::ANDROID)
         );
-        assert!(android_payload.web_info.is_unset());
+        assert_eq!(android_ua.device.as_deref(), Some("Desktop"));
+        assert_eq!(
+            android_ua.os_version.as_deref(),
+            Some(web_defaults.os_version.as_str())
+        );
+        assert_eq!(
+            android_payload
+                .web_info
+                .as_option()
+                .and_then(|info| info.web_sub_platform),
+            Some(WebSubPlatform::WEB_BROWSER)
+        );
         let android_props = decode_props(&android_payload);
         assert_eq!(android_props.os.as_deref(), Some("Android"));
         assert_eq!(
@@ -18703,10 +18793,12 @@ mod tests {
 
         // 3. WhatsApp Business SMB Android View-Once registration payload
         let biz_payload = reg_payload(true, true);
+        let biz_ua = biz_payload.user_agent.as_option().expect("user_agent");
         assert_eq!(
-            biz_payload.user_agent.as_option().and_then(|ua| ua.platform),
+            biz_ua.platform,
             Some(wa::client_payload::user_agent::Platform::SMB_ANDROID)
         );
+        assert_eq!(biz_ua.device.as_deref(), Some("Desktop"));
         assert_eq!(
             biz_payload
                 .web_info
@@ -18719,6 +18811,64 @@ mod tests {
         assert_eq!(
             biz_props.platform_type,
             Some(wa::device_props::PlatformType::ANDROID_PHONE)
+        );
+    }
+
+    #[test]
+    fn view_once_logged_out_and_pair_platform_log_helpers_redact_untrusted_values() {
+        use whatsapp_rust::wacore::types::events::ConnectFailureReason;
+        use whatsapp_rust::wacore_binary::builder::NodeBuilder;
+
+        assert_eq!(pair_platform_label("android"), "android");
+        assert_eq!(pair_platform_label("smba"), "smba");
+        assert_eq!(pair_platform_label(""), "none");
+        assert_eq!(pair_platform_label("5511999999999@s.whatsapp.net"), "other");
+
+        let stream_516 = wa_events::LoggedOut::builder()
+            .on_connect(false)
+            .reason(ConnectFailureReason::LoggedOut)
+            .raw(
+                NodeBuilder::new("stream:error")
+                    .attr("code", "516")
+                    .build(),
+            )
+            .build();
+        assert_eq!(
+            logged_out_log_fields(&stream_516),
+            ("stream:error", "516".to_owned(), "none")
+        );
+
+        let conflict = wa_events::LoggedOut::builder()
+            .on_connect(false)
+            .reason(ConnectFailureReason::LoggedOut)
+            .raw(
+                NodeBuilder::new("stream:error")
+                    .children([NodeBuilder::new("conflict")
+                        .attr("type", "device_removed")
+                        .build()])
+                    .build(),
+            )
+            .build();
+        assert_eq!(
+            logged_out_log_fields(&conflict),
+            ("stream:error", "none".to_owned(), "device_removed")
+        );
+
+        let untrusted = wa_events::LoggedOut::builder()
+            .on_connect(true)
+            .reason(ConnectFailureReason::LoggedOut)
+            .raw(
+                NodeBuilder::new("secret_tag")
+                    .attr("code", "leak@s.whatsapp.net")
+                    .children([NodeBuilder::new("conflict")
+                        .attr("type", "secret_token")
+                        .build()])
+                    .build(),
+            )
+            .build();
+        assert_eq!(
+            logged_out_log_fields(&untrusted),
+            ("other", "none".to_owned(), "other")
         );
     }
 

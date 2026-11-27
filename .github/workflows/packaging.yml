@@ -39,6 +39,7 @@ permissions:
 
 jobs:
   packaging:
+    if: github.repository == 'crmne/zapfast' || inputs.version != ''
     permissions:
       contents: write
     uses: crmne/native-packages/.github/workflows/package.yml@25a4214d2f203357c84b069f39de7c17c0be6253 # v0.11.0

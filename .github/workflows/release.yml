@@ -40,7 +40,7 @@ jobs:
     # The Windows jobs sign in to Azure Artifact Signing as the app
     # registration that trusts only this environment, which deploys only
     # from v* tags (PACKAGING.md, "Windows signing").
-    environment: ${{ startsWith(matrix.os, 'windows') && 'windows-signing' || '' }}
+    environment: ${{ github.repository == 'crmne/zapfast' && startsWith(matrix.os, 'windows') && 'windows-signing' || '' }}
     # The Artifact Signing account native-packages signs with; empty
     # outside the windows-signing environment, which leaves builds unsigned.
     env:
@@ -245,7 +245,22 @@ jobs:
           cp "$RUNNER_TEMP/macos-packages/packages/macos-universal/dmg/"*.dmg dist/
 
       - name: Verify the notarized release app
+        if: ${{ env.APPLE_CERTIFICATE_P12 != '' && env.APPLE_ID != '' }}
         run: bash packaging/macos/verify.sh "dist/zapfast-${GITHUB_REF_NAME}-macos-universal.dmg"
+
+      - name: Verify the unsigned universal macOS DMG
+        if: ${{ env.APPLE_CERTIFICATE_P12 == '' || env.APPLE_ID == '' }}
+        run: |
+          dmg="dist/zapfast-${GITHUB_REF_NAME}-macos-universal.dmg"
+          test -f "$dmg"
+          hdiutil verify "$dmg"
+          mount="$(mktemp -d)"
+          trap 'hdiutil detach "$mount" >/dev/null 2>&1 || true; rmdir "$mount" 2>/dev/null || true' EXIT
+          hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount" >/dev/null
+          app="$mount/ZapFast.app"
+          test -d "$app"
+          codesign --verify --strict --deep "$app"
+          lipo "$app/Contents/MacOS/zapfast" -verify_arch x86_64 arm64
 
       - name: Attest macOS package
         uses: crmne/native-packages/.github/actions/attest@25a4214d2f203357c84b069f39de7c17c0be6253 # v0.11.0
@@ -255,6 +270,69 @@ jobs:
         with:
           name: macos-universal
           path: dist/*.dmg
+          if-no-files-found: error
+
+  linux-packages:
+    name: Linux packages (AppImage, DEB, RPM)
+    needs: build
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: x86_64-unknown-linux-gnu
+          path: dist
+      - uses: actions/download-artifact@v7
+        with:
+          name: aarch64-unknown-linux-gnu
+          path: dist
+      - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1.335.0
+        with:
+          ruby-version: '4.0'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.4'
+          cache: false
+      - name: Install Linux packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libarchive-tools binutils xz-utils squashfs-tools zsync \
+            libasound2t64 libpipewire-0.3-0t64
+          gem install native-packages --version 0.11.0 --no-document
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.47.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Build AppImage, DEB and RPM packages
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          native-packages build \
+            --version "$version" \
+            --target linux-amd64 --target linux-arm64 \
+            --defer-recipes \
+            --output "$RUNNER_TEMP/linux-packages"
+          mkdir -p dist/linux-packages
+          find "$RUNNER_TEMP/linux-packages/packages" -maxdepth 3 -type f \
+            \( -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \) \
+            -exec cp {} dist/linux-packages/ \;
+          ls -la dist/linux-packages/
+      - name: Smoke-test the x86_64 AppImage
+        run: |
+          set -- dist/linux-packages/zapfast-*-x86_64.AppImage
+          test "$#" -eq 1
+          chmod +x "$1"
+          "$1" --appimage-extract-and-run --version | grep -Ex 'zapfast [0-9]+\.[0-9]+\.[0-9]+.*'
+      - name: Attest Linux packages
+        uses: crmne/native-packages/.github/actions/attest@25a4214d2f203357c84b069f39de7c17c0be6253 # v0.11.0
+        with:
+          subject-path: dist/linux-packages/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-packages
+          path: dist/linux-packages/*
           if-no-files-found: error
 
   # The Linux build packaged as a Flatpak bundle: the same binary, in the
@@ -299,11 +377,13 @@ jobs:
 
   publish:
     name: GitHub release
-    needs: [build, macos, flatpak]
+    needs: [build, macos, linux-packages, flatpak]
     runs-on: ubuntu-latest
-    environment: release-signing
+    environment: ${{ github.repository == 'crmne/zapfast' && 'release-signing' || '' }}
     permissions:
       contents: write
+    env:
+      ZAPFAST_UPDATE_SIGNING_KEY: ${{ secrets.ZAPFAST_UPDATE_SIGNING_KEY }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -313,16 +393,25 @@ jobs:
           path: dist
           merge-multiple: true
       - uses: ruby/setup-ruby@a0102e0972be65f351c307e2d64b9314a57c8073 # v1
+        if: ${{ env.ZAPFAST_UPDATE_SIGNING_KEY != '' }}
         with:
           ruby-version: '4.0'
       - name: Sign update manifest
+        if: ${{ env.ZAPFAST_UPDATE_SIGNING_KEY != '' }}
         uses: crmne/native-packages/.github/actions/sign-release@25a4214d2f203357c84b069f39de7c17c0be6253 # v0.11.0
         with:
           directory: dist
           public-key: assets/update-public-key.hex
           key-env: ZAPFAST_UPDATE_SIGNING_KEY
-        env:
-          ZAPFAST_UPDATE_SIGNING_KEY: ${{ secrets.ZAPFAST_UPDATE_SIGNING_KEY }}
+      - name: Generate SHA-256 checksums
+        if: ${{ env.ZAPFAST_UPDATE_SIGNING_KEY == '' }}
+        run: |
+          cd dist
+          rm -f checksums.txt checksums.txt.sig
+          find . -maxdepth 1 -type f ! -name 'checksums.txt*' -printf '%P\n' \
+            | LC_ALL=C sort \
+            | xargs sha256sum > checksums.txt
+          cat checksums.txt
       # Publish the reviewed notes committed before the tag, never a
       # generated summary. A stable tag without them stops here; a
       # prerelease without them gets a short placeholder.
@@ -332,7 +421,7 @@ jobs:
           if [ -f "$notes" ]; then
             cp "$notes" release-notes.md
           elif [[ "$GITHUB_REF_NAME" == *-* ]]; then
-            echo "Prerelease build of ZapFast ${GITHUB_REF_NAME}." > release-notes.md
+            echo "Prerelease build of ZapFast Plus ${GITHUB_REF_NAME}." > release-notes.md
           else
             echo "::error::Write $notes and push it before tagging a stable release."
             exit 1
@@ -340,7 +429,7 @@ jobs:
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: dist/*
-          name: ZapFast ${{ github.ref_name }}
+          name: ZapFast Plus ${{ github.ref_name }}
           body_path: release-notes.md
           generate_release_notes: false
           draft: ${{ contains(github.ref_name, '-') }}
@@ -350,7 +439,7 @@ jobs:
   packaging:
     permissions:
       contents: write
-    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    if: github.repository == 'crmne/zapfast' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
     needs: publish
     uses: ./.github/workflows/packaging.yml
     with:

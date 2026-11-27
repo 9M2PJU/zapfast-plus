@@ -25,9 +25,9 @@ libraries:
     rpm: libstdc++.so.6()(64bit)
 nfpm:
   name: zapfast
-  maintainer: Carmine Paolino <carmine@paolino.me>
-  homepage: https://zapfast.rocks
-  description: Fast native WhatsApp client
+  maintainer: Lucas Apolinario <lucasapolinarioo@users.noreply.github.com>
+  homepage: https://github.com/lucasapolinarioo/zapfast-plus
+  description: ZapFast Plus native WhatsApp client with privacy features and AMOLED Crimson theme
   license: MIT
   provides: [fastsapp]
   conflicts: [fastsapp]
@@ -165,7 +165,7 @@ targets:
       local: dist/zapfast-v@VERSION@-aarch64-unknown-linux-gnu.tar.gz
       release_asset: zapfast-v@VERSION@-aarch64-unknown-linux-gnu.tar.gz
 release:
-  repository: crmne/zapfast
+  repository: lucasapolinarioo/zapfast-plus
   checksums: checksums.txt
   prereleases: true
 assets:
@@ -180,7 +180,7 @@ assets:
     local: dist/zapfast-v@VERSION@-macos-universal.dmg
   SOURCE:
     file: zapfast-@VERSION@.tar.gz
-    url: https://github.com/crmne/zapfast/archive/refs/tags/v@VERSION@.tar.gz
+    url: https://github.com/lucasapolinarioo/zapfast-plus/archive/refs/tags/v@VERSION@.tar.gz
     checksummed: false
     local: dist/zapfast-@VERSION@.tar.gz
 templates:

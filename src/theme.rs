@@ -105,6 +105,39 @@ pub enum BubbleStyle {
 }
 
 impl Palette {
+    /// True AMOLED black paired with the ZapFast Plus logo's crimson red:
+    /// pitch-black surfaces, sharp crimson outlines, red buttons and highlights,
+    /// and blood-red outgoing bubbles.
+    pub fn crimson() -> Self {
+        Self {
+            dark: true,
+            window: Color32::BLACK,
+            panel: Color32::from_rgb(0x05, 0x05, 0x07),
+            surface: Color32::from_rgb(0x14, 0x06, 0x07),
+            surface_hover: Color32::from_rgb(0x26, 0x09, 0x0b),
+            surface_active: Color32::from_rgb(0x3b, 0x0c, 0x0f),
+            outline: Color32::from_rgb(0x5e, 0x13, 0x16),
+            text: Color32::from_rgb(0xf5, 0xe9, 0xea),
+            // Secondary and dim text stay crimson while reaching WCAG AA (4.5:1)
+            // on the window, panel, surface, and menu colours.
+            secondary: Color32::from_rgb(0xe6, 0x60, 0x60),
+            dim: Color32::from_rgb(0xd6, 0x50, 0x50),
+            accent: Color32::from_rgb(0xf7, 0x25, 0x25),
+            accent_hover: Color32::from_rgb(0xff, 0x45, 0x45),
+            on_accent: Color32::from_rgb(0x05, 0x05, 0x07),
+            danger: Color32::from_rgb(0xff, 0x38, 0x38),
+            warning: Color32::from_rgb(0xff, 0x99, 0x33),
+            overlay: Color32::from_rgb(0x0b, 0x04, 0x05),
+            shadow: Color32::from_black_alpha(200),
+            chat: Color32::BLACK,
+            bubble_in: Color32::from_rgb(0x17, 0x07, 0x08),
+            bubble_out: Color32::from_rgb(0x4d, 0x0a, 0x0d),
+            link: Color32::from_rgb(0xff, 0x4d, 0x4d),
+            read: Color32::from_rgb(0xff, 0x2e, 0x2e),
+            bubbles: BubbleStyle::WhatsApp,
+        }
+    }
+
     pub fn dark() -> Self {
         Self {
             dark: true,
@@ -255,6 +288,13 @@ impl Palette {
     /// through the window is [`crate::backdrop::active`].
     pub fn vibrant(&self) -> bool {
         self.bubbles == BubbleStyle::Messages
+    }
+
+    /// Whether dark surfaces sit close to pure AMOLED black, so buttons and
+    /// controls keep a crisp `outline` edge instead of disappearing into the
+    /// panel.
+    pub fn amoled_edges(&self) -> bool {
+        self.dark && contrast(self.surface, self.panel) < 1.12
     }
 
     /// The chat list's background. Over a window's material it only darkens
@@ -709,6 +749,12 @@ pub fn apply(ctx: &egui::Context, palette: &Palette) {
         widget.bg_stroke = Stroke::NONE;
         widget.fg_stroke = Stroke::new(1.0, palette.text);
         widget.expansion = 0.0;
+    }
+    if palette.amoled_edges() {
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, palette.outline);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, palette.accent);
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0, palette.accent);
+        visuals.widgets.open.bg_stroke = Stroke::new(1.0, palette.accent);
     }
     visuals.widgets.noninteractive.corner_radius = corner;
     visuals.widgets.noninteractive.bg_fill = palette.panel;
@@ -1220,6 +1266,19 @@ pub fn soft_button(
             palette.surface
         };
         ui.painter().rect_filled(rect, rect.height() / 2.0, fill);
+        if palette.amoled_edges() {
+            let stroke_color = if active || hovered {
+                palette.accent
+            } else {
+                palette.outline
+            };
+            ui.painter().rect_stroke(
+                rect,
+                rect.height() / 2.0,
+                Stroke::new(1.0, stroke_color),
+                egui::StrokeKind::Inside,
+            );
+        }
         let mut x = rect.left() + padding.x;
         if let Some(icon) = icon {
             let icon_rect = egui::Rect::from_center_size(
@@ -1646,6 +1705,7 @@ mod tests {
         mid.chat = Color32::from_rgb(0x3a, 0x3f, 0x4b);
         mid.bubble_in = Color32::from_rgb(0x4c, 0x52, 0x60);
         let palettes = [
+            Palette::crimson(),
             Palette::dark(),
             preset("Catppuccin.json"),
             mid,
@@ -1723,6 +1783,7 @@ mod tests {
     #[test]
     fn built_in_text_colours_reach_aa() {
         for (name, p) in [
+            ("crimson", Palette::crimson()),
             ("dark", Palette::dark()),
             ("light", Palette::light()),
             ("messages", Palette::messages()),
@@ -1832,6 +1893,7 @@ mod tests {
     #[test]
     fn bubble_text_is_readable_in_every_palette() {
         let palettes = [
+            ("crimson", Palette::crimson()),
             ("dark", Palette::dark()),
             ("light", Palette::light()),
             ("messages", Palette::messages()),
@@ -1929,6 +1991,19 @@ mod tests {
             .palette;
         let ratio = contrast(palette.on_accent, palette.accent_hover);
         assert!(ratio >= 4.5, "hover contrast is only {ratio:.2}:1");
+    }
+
+    #[test]
+    fn crimson_default_palette_has_amoled_edges_and_readable_hover_buttons() {
+        let crimson = Palette::crimson();
+        assert!(crimson.dark);
+        assert_eq!(crimson.window, Color32::BLACK);
+        assert_eq!(crimson.chat, Color32::BLACK);
+        assert!(crimson.amoled_edges());
+        assert!(!Palette::dark().amoled_edges());
+        assert!(!Palette::light().amoled_edges());
+        let hover_ratio = contrast(crimson.on_accent, crimson.accent_hover);
+        assert!(hover_ratio >= 4.5, "hover contrast is only {hover_ratio:.2}:1");
     }
 
     /// Every colour ZapFast has can be set by name, including the chat

@@ -29,9 +29,12 @@ pub(crate) fn unhex(value: &str) -> Option<Vec<u8>> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeChoice {
+    /// Default ZapFast Plus AMOLED Black + Crimson Red theme matching the logo.
+    #[default]
+    #[serde(alias = "amoled_red", alias = "amoled-red")]
+    Crimson,
     Dark,
     Light,
-    #[default]
     System,
     /// macOS's greys, light or dark as the system is, with bubbles shaped as
     /// Messages draws them.
@@ -42,10 +45,17 @@ impl ThemeChoice {
     /// The choices Settings offers, on every platform. Messages shows the
     /// desktop through its window where the platform can, and is opaque in
     /// its own colours elsewhere (see [`crate::backdrop`]).
-    pub const ALL: &[ThemeChoice] = &[Self::System, Self::Light, Self::Dark, Self::Messages];
+    pub const ALL: &[ThemeChoice] = &[
+        Self::Crimson,
+        Self::System,
+        Self::Light,
+        Self::Dark,
+        Self::Messages,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Crimson => "AMOLED Crimson",
             Self::Dark => "Dark",
             Self::Light => "Light",
             Self::System => "Follow system",
@@ -569,7 +579,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             version: SETTINGS_VERSION,
-            theme: ThemeChoice::System,
+            theme: ThemeChoice::Crimson,
             messages_theme: false,
             font: FontChoice::System,
             custom_titlebar: false,
@@ -990,17 +1000,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn theme_defaults_to_follow_system_for_new_and_missing_settings() {
-        assert_eq!(ThemeChoice::default(), ThemeChoice::System);
-        assert_eq!(Settings::default().theme, ThemeChoice::System);
+    fn theme_defaults_to_crimson_for_new_and_missing_settings() {
+        assert_eq!(ThemeChoice::default(), ThemeChoice::Crimson);
+        assert_eq!(Settings::default().theme, ThemeChoice::Crimson);
 
         let dir = tempfile::tempdir().unwrap();
         let missing_path = dir.path().join("missing-settings.json");
-        assert_eq!(Settings::load(&missing_path).theme, ThemeChoice::System);
+        assert_eq!(Settings::load(&missing_path).theme, ThemeChoice::Crimson);
 
         let path = dir.path().join("settings.json");
         std::fs::write(&path, "{}").unwrap();
-        assert_eq!(Settings::load(&path).theme, ThemeChoice::System);
+        assert_eq!(Settings::load(&path).theme, ThemeChoice::Crimson);
     }
 
     #[test]
@@ -1009,6 +1019,7 @@ mod tests {
         let path = dir.path().join("settings.json");
 
         for theme in [
+            ThemeChoice::Crimson,
             ThemeChoice::Dark,
             ThemeChoice::Light,
             ThemeChoice::System,

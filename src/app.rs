@@ -1559,6 +1559,7 @@ impl App {
         let palette = settings
             .cached_palette()
             .unwrap_or_else(|| match settings.theme {
+                ThemeChoice::Crimson => Palette::crimson(),
                 ThemeChoice::Light => Palette::light(),
                 ThemeChoice::Messages => Palette::messages(),
                 _ => Palette::dark(),
@@ -7309,7 +7310,7 @@ impl App {
     fn apply_theme(&mut self, ctx: &egui::Context) {
         let preference = self.settings.cached_palette().map_or_else(
             || match self.settings.theme {
-                ThemeChoice::Dark => egui::ThemePreference::Dark,
+                ThemeChoice::Crimson | ThemeChoice::Dark => egui::ThemePreference::Dark,
                 ThemeChoice::Light => egui::ThemePreference::Light,
                 // Messages follows the system's appearance, as Messages does.
                 ThemeChoice::System | ThemeChoice::Messages => egui::ThemePreference::System,
@@ -7356,16 +7357,17 @@ impl App {
             }
         };
         let palette = self.settings.cached_palette().unwrap_or_else(|| {
-            if self.settings.theme == ThemeChoice::Messages {
-                if dark {
-                    Palette::messages()
-                } else {
-                    Palette::messages_light()
+            match self.settings.theme {
+                ThemeChoice::Crimson => Palette::crimson(),
+                ThemeChoice::Messages => {
+                    if dark {
+                        Palette::messages()
+                    } else {
+                        Palette::messages_light()
+                    }
                 }
-            } else if dark {
-                Palette::dark()
-            } else {
-                Palette::light()
+                _ if dark => Palette::dark(),
+                _ => Palette::light(),
             }
         });
         if crate::theme::apply_text_rendering_change(ctx) {

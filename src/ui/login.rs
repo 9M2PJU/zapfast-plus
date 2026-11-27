@@ -184,11 +184,28 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
                         .color(palette.secondary),
                 )
                 .on_hover_text(
-                    "Registra este PC como dispositivo conectado Android (Chrome (Android)) para receber mídias de visualização única.",
+                    "Define o perfil nativo Android (UserAgent.platform = ANDROID) no registro para que o servidor do WhatsApp entregue chaves de visualização única ao vivo.",
                 );
             if cb.changed() {
                 app.settings.gb.view_once_android_pairing = android_pairing;
                 app.actions.push(Action::GbSyncSettings);
+            }
+            if app.settings.gb.view_once_android_pairing {
+                let mut android_business = app.settings.gb.view_once_android_business;
+                let biz_cb = ui
+                    .checkbox(
+                        &mut android_business,
+                        egui::RichText::new("Conta WhatsApp Business (perfil SMB Android)")
+                            .font(theme::regular(12.0))
+                            .color(palette.secondary),
+                    )
+                    .on_hover_text(
+                        "Ative esta opção se o celular principal usa WhatsApp Business.",
+                    );
+                if biz_cb.changed() {
+                    app.settings.gb.view_once_android_business = android_business;
+                    app.actions.push(Action::GbSyncSettings);
+                }
             }
         }
     }

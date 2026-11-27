@@ -3607,12 +3607,6 @@ pub enum Action {
         chat: ChatId,
         message: String,
     },
-    /// Requests on-demand history sync from the primary phone to recover a
-    /// view-once placeholder that arrived without media keys on live fanout.
-    GbRecoverViewOnce {
-        chat: ChatId,
-        message: String,
-    },
 }
 
 #[cfg(test)]

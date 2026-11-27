@@ -152,9 +152,10 @@ fn privacy_section(app: &App) -> Section {
     );
 
     let linked = app.is_linked();
+    let android_pairing_on = app.settings.gb.view_once_android_pairing;
     s.row(
         "Pareamento compatível com visualização única (modo Android)",
-        "O WhatsApp não envia chaves de visualização única para sessões Desktop/Web. Ativar esta opção registra o PC como dispositivo conectado Android (exibido como Chrome (Android) em Aparelhos conectados) e exige desvincular e ler o QR Code novamente.",
+        "Define o perfil nativo Android (UserAgent.platform = ANDROID) no handshake de registro para que o servidor do WhatsApp entregue as chaves de mídia de visualização única ao vivo. Exige desvincular e ler o QR Code novamente.",
         move |ui, app| {
             gb_switch(
                 ui,
@@ -178,6 +179,21 @@ fn privacy_section(app: &App) -> Section {
             }
         },
     );
+
+    if android_pairing_on {
+        s.row(
+            "Conta WhatsApp Business (perfil SMB Android)",
+            "Ative se o celular principal usa WhatsApp Business (usa UserAgent.platform = SMB_ANDROID com web_info no registro). Exige desvincular e parear novamente se alterado após o pareamento.",
+            |ui, app| {
+                gb_switch(
+                    ui,
+                    app,
+                    |g| g.view_once_android_business,
+                    |g, v| g.view_once_android_business = v,
+                );
+            },
+        );
+    }
 
     // #7 Visualizar status anonimamente
     s.row(

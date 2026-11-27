@@ -2070,30 +2070,6 @@ impl Archive {
         rows.collect()
     }
 
-    /// Returns the earliest message strictly newer than `(timestamp, id)` in `chat`,
-    /// used as an anchor for on-demand history sync recovery of a view-once stub.
-    pub fn newer_anchor_after(
-        &self,
-        chat: &str,
-        timestamp: i64,
-        id: &str,
-    ) -> Result<Option<(String, bool, i64)>> {
-        let mut statement = self.connection.prepare(
-            "SELECT id, from_me, timestamp FROM messages
-             WHERE chat = ?1
-               AND id != ?3
-               AND (timestamp > ?2 OR (timestamp = ?2 AND rowid > COALESCE((SELECT rowid FROM messages WHERE chat = ?1 AND id = ?3), 0)))
-             ORDER BY timestamp ASC, rowid ASC
-             LIMIT 1",
-        )?;
-        let mut rows = statement.query(params![chat, timestamp, id])?;
-        if let Some(row) = rows.next()? {
-            Ok(Some((row.get(0)?, row.get(1)?, row.get(2)?)))
-        } else {
-            Ok(None)
-        }
-    }
-
     /// Messages filed as unsupported without a named kind, with their raw protobuf.
     pub fn unsupported_with_raw(&self) -> Result<Vec<(String, String, Vec<u8>)>> {
         let mut statement = self.connection.prepare(

@@ -816,10 +816,10 @@ fn app_version() -> wa::device_props::AppVersion {
 }
 
 /// Device properties sent during registration/pairing.
-/// When `android_pairing` is enabled, advertises an Android companion so
-/// WhatsApp's fanout keeps sending View-Once media ciphertexts alongside the
-/// unavailable marker (requires fresh pairing; `whatsapp-rust` keeps the
-/// QR/pair-code `companion_platform_id` on `'1'` automatically).
+/// Works alongside [`client_profile_for_pairing`]: when `android_pairing` is
+/// enabled, advertises `os = "Android"` and `PlatformType::ANDROID_PHONE`
+/// (`whatsapp-rust` keeps the QR/pair-code `companion_platform_id` on `'1'`
+/// automatically).
 fn device_props_override(android_pairing: bool) -> DevicePropsOverride {
     if android_pairing {
         DevicePropsOverride::new()
@@ -831,6 +831,27 @@ fn device_props_override(android_pairing: bool) -> DevicePropsOverride {
             .with_os(device_name())
             .with_version(app_version())
             .with_platform_type(wa::device_props::PlatformType::DESKTOP)
+    }
+}
+
+/// Noise-handshake `ClientProfile` override applied before `bot.spawn()`.
+/// WhatsApp gates live View-Once `<enc>` delivery on `ClientPayload.user_agent.platform`
+/// recorded at registration time (`Platform::ANDROID` for standard WhatsApp,
+/// `Platform::SMB_ANDROID` with `WebSubPlatform::WEB_BROWSER` for WhatsApp Business).
+fn client_profile_for_pairing(
+    android_pairing: bool,
+    business: bool,
+) -> Option<whatsapp_rust::wacore::client_profile::ClientProfile> {
+    use whatsapp_rust::wacore::client_profile::ClientProfile;
+    if !android_pairing {
+        return None;
+    }
+    if business {
+        let mut profile = ClientProfile::smb_android("13");
+        profile.include_web_info = true;
+        Some(profile)
+    } else {
+        Some(ClientProfile::android("13"))
     }
 }
 
@@ -1088,7 +1109,6 @@ pub async fn run(
         sticker_pace: Default::default(),
         gb: initial_gb,
         deferred_receipts: HashMap::new(),
-        pending_view_once_recovery: HashMap::new(),
         sticker_failed: HashSet::new(),
         sticker_download_failed: HashSet::new(),
         sticker_resume: false,
@@ -1708,9 +1728,6 @@ struct Worker {
     gb: crate::gb::GbWorkerConfig,
     /// Unread incoming message ids held back when `read_receipts_on_reply` is active.
     deferred_receipts: HashMap<ChatId, Vec<(String, String)>>,
-    /// Chats with a recent `UnavailableType::ViewOnce` live stub awaiting
-    /// on-demand history sync recovery from the primary phone.
-    pending_view_once_recovery: HashMap<ChatId, (String, i64)>,
     /// Recent stickers whose download failed this session, not asked again.
     sticker_failed: HashSet<String>,
     /// Chat stickers whose picker download failed this session, not asked
@@ -2822,11 +2839,6 @@ impl Worker {
             let Ok(message) = wa::Message::decode_from_slice(&raw) else {
                 continue;
             };
-            let base = unwrap_view_once_base(&message);
-            let Some(mut content) = classify_with_options(&message, self.gb.preserve_view_once)
-            else {
-                continue;
-            };
             let Ok(Some(existing)) = self.archive.message(&chat, &id) else {
                 continue;
             };
@@ -2838,6 +2850,12 @@ impl Worker {
             if existing.edited {
                 continue;
             }
+            let base = unwrap_view_once_base(&message);
+            let Some(mut content) =
+                classify_with_options(&message, self.gb.preserve_view_once && !existing.from_me)
+            else {
+                continue;
+            };
             content.keep_local_paths(&existing.content);
             let mentions = self.mentions_of(&recorded_mention_ids(base));
             let thumbnail = thumbnail_of(base);
@@ -3299,6 +3317,16 @@ impl Worker {
             .await;
         match bot {
             Ok(bot) => {
+                if let Some(profile) = client_profile_for_pairing(
+                    self.gb.view_once_android_pairing,
+                    self.gb.view_once_android_business,
+                ) {
+                    log::info!(
+                        "applying client profile for view-once compatibility (business={})",
+                        self.gb.view_once_android_business
+                    );
+                    bot.client().set_client_profile(profile).await;
+                }
                 let handle = bot.spawn();
                 self.client = Some(handle.client());
                 self.handle = Some(handle);
@@ -4863,7 +4891,6 @@ impl Worker {
         self.older_ids_match = false;
         self.forward_queue = None;
         self.pending_older.clear();
-        self.pending_view_once_recovery.clear();
         self.pending_avatars.clear();
         // A star request belongs to the account that just left. A task that
         // finishes after logout must not write the next account, whose
@@ -5669,7 +5696,8 @@ impl Worker {
             push_name.as_deref(),
             poll_baseline,
         );
-        if self.gb.preserve_view_once
+        if !from_me
+            && self.gb.preserve_view_once
             && self.client.is_some()
             && self
                 .archive
@@ -5686,22 +5714,8 @@ impl Worker {
         {
             // Eagerly decrypt and cache view-once media before WhatsApp's CDN
             // link expires or is invalidated after being opened on the phone.
+            log::info!("view-once live media received with keys; downloading locally");
             self.download_media(chat.clone(), id.clone(), None, false);
-        }
-        if self.gb.preserve_view_once
-            && let Some((stub_id, stub_ts)) = self.pending_view_once_recovery.get(&chat)
-            && stub_id != &id
-            && info.timestamp.timestamp() >= *stub_ts
-        {
-            self.pending_view_once_recovery.remove(&chat);
-            self.trigger_view_once_history_recovery(
-                &chat,
-                &id,
-                from_me,
-                info.timestamp.timestamp(),
-                10,
-                Duration::from_millis(500),
-            );
         }
         if sent_elsewhere {
             self.settle_early_receipts(&chat, &id);
@@ -6268,59 +6282,17 @@ impl Worker {
         };
         let id = row.id.clone();
         let chat = row.chat.clone();
-        let timestamp = row.timestamp;
         self.archive_list_message(list, row, None, push_name.as_deref(), false);
-        if unavailable == wa_events::UnavailableType::ViewOnce
-            && self.gb.preserve_view_once
-            && !from_me
-        {
-            self.pending_view_once_recovery
-                .insert(chat.clone(), (id.clone(), timestamp));
-            self.trigger_view_once_history_recovery(
-                &chat,
-                "",
-                false,
-                timestamp.saturating_add(60),
-                10,
-                Duration::from_secs(2),
+        if unavailable == wa_events::UnavailableType::ViewOnce {
+            log::info!(
+                "view-once unavailable stub received (android_pairing={}, business={})",
+                self.gb.view_once_android_pairing,
+                self.gb.view_once_android_business
             );
         }
         if from_me {
             self.settle_early_receipts(&chat, &id);
         }
-    }
-
-    /// Requests a small on-demand history sync chunk from the primary phone
-    /// to recover an incoming view-once placeholder whose live fanout arrived
-    /// without media keys (`UnavailableType::ViewOnce`).
-    fn trigger_view_once_history_recovery(
-        &self,
-        chat: &str,
-        anchor_id: &str,
-        anchor_from_me: bool,
-        anchor_ts: i64,
-        count: i32,
-        delay: Duration,
-    ) {
-        let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(chat)) else {
-            return;
-        };
-        let anchor_id = anchor_id.to_owned();
-        let has_anchor = !anchor_id.is_empty();
-        tokio::spawn(async move {
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-            }
-            match client
-                .fetch_message_history(&jid, &anchor_id, anchor_from_me, anchor_ts, count)
-                .await
-            {
-                Ok(_) => log::info!(
-                    "view-once history recovery: requested from phone (anchor_present={has_anchor}, count={count})"
-                ),
-                Err(error) => log::debug!("view-once history recovery request failed: {error}"),
-            }
-        });
     }
 
     /// Archives a message and emits chat and row updates.
@@ -6876,7 +6848,8 @@ impl Worker {
                         unopened += 1;
                         continue;
                     };
-                    if !fill_from_edit(&mut message, &body, secret, self.gb.preserve_view_once) {
+                    let preserve_row_view_once = self.gb.preserve_view_once && !message.from_me;
+                    if !fill_from_edit(&mut message, &body, secret, preserve_row_view_once) {
                         unopened += 1;
                         continue;
                     }
@@ -7040,13 +7013,6 @@ impl Worker {
                     log::warn!("could not store a history message: {error}");
                 } else {
                     if view_once_upgraded {
-                        if self
-                            .pending_view_once_recovery
-                            .get(&id)
-                            .is_some_and(|(stub_id, _)| stub_id == &row.id)
-                        {
-                            self.pending_view_once_recovery.remove(&id);
-                        }
                         log::info!(
                             "view-once history recovery: upgraded placeholder from phone history"
                         );
@@ -8950,11 +8916,13 @@ impl Worker {
                     self.gb.freeze_last_seen || self.gb.hide_second_tick || self.gb.ghost_mode;
                 let prev_preserve_view_once = self.gb.preserve_view_once;
                 let prev_android_pairing = self.gb.view_once_android_pairing;
+                let prev_android_business = self.gb.view_once_android_business;
                 self.gb = cfg;
                 if !prev_preserve_view_once && self.gb.preserve_view_once {
                     self.upgrade_archived_view_once();
                 }
-                if prev_android_pairing != self.gb.view_once_android_pairing
+                if (prev_android_pairing != self.gb.view_once_android_pairing
+                    || prev_android_business != self.gb.view_once_android_business)
                     && self.handle.is_some()
                     && self.me_pn.is_none()
                     && self.me_lid.is_none()
@@ -9008,42 +8976,6 @@ impl Worker {
                         log::debug!("status read receipt not sent: {error}");
                     }
                 });
-            }
-            Command::RecoverViewOnce { chat, message } => {
-                let target_ts = self
-                    .archive
-                    .message(&chat, &message)
-                    .ok()
-                    .flatten()
-                    .map(|row| row.timestamp);
-                if let Some(ts) = target_ts
-                    && let Ok(Some((anchor_id, anchor_from_me, anchor_ts))) =
-                        self.archive.newer_anchor_after(&chat, ts, &message)
-                {
-                    self.trigger_view_once_history_recovery(
-                        &chat,
-                        &anchor_id,
-                        anchor_from_me,
-                        anchor_ts,
-                        15,
-                        Duration::ZERO,
-                    );
-                } else {
-                    let ts = target_ts
-                        .unwrap_or_else(crate::util::now)
-                        .max(crate::util::now())
-                        .saturating_add(60);
-                    self.pending_view_once_recovery
-                        .insert(chat.clone(), (message, target_ts.unwrap_or_else(crate::util::now)));
-                    self.trigger_view_once_history_recovery(
-                        &chat,
-                        "",
-                        false,
-                        ts,
-                        10,
-                        Duration::ZERO,
-                    );
-                }
             }
             Command::GifResults {
                 query,
@@ -15272,7 +15204,8 @@ fn parse_conversation_with_options(
             Some((target, sealed)) => (target, true, Some(sealed)),
             None => (id, edited, None),
         };
-        let content = match classify_with_options(message, preserve_view_once) {
+        let preserve_row_view_once = preserve_view_once && !from_me;
+        let content = match classify_with_options(message, preserve_row_view_once) {
             Some(content) => Some(content),
             // A placeholder the opened edit replaces.
             None if sealed.is_some() => Some(Content::Unsupported {
@@ -15288,7 +15221,7 @@ fn parse_conversation_with_options(
         if is_view_once_message(original)
             && let Some(kind) = crate::model::OnceMedia::of(&content)
         {
-            if preserve_view_once && has_downloadable_media(unwrap_view_once_base(message)) {
+            if preserve_row_view_once && has_downloadable_media(unwrap_view_once_base(message)) {
                 if let Some(media) = content.media_mut() {
                     media.view_once = true;
                 }
@@ -18690,6 +18623,106 @@ mod tests {
     }
 
     #[test]
+    fn view_once_client_profile_and_registration_payload_cover_web_android_and_business() {
+        use whatsapp_rust::wacore::client_profile::WebSubPlatform;
+        use whatsapp_rust::wacore::store::Device;
+
+        assert!(client_profile_for_pairing(false, false).is_none());
+        assert!(client_profile_for_pairing(false, true).is_none());
+
+        let std_profile = client_profile_for_pairing(true, false).expect("android profile");
+        assert_eq!(
+            std_profile.user_agent_platform,
+            wa::client_payload::user_agent::Platform::ANDROID
+        );
+        assert!(!std_profile.include_web_info);
+        assert_eq!(std_profile.os_version, "13");
+
+        let biz_profile = client_profile_for_pairing(true, true).expect("smb android profile");
+        assert_eq!(
+            biz_profile.user_agent_platform,
+            wa::client_payload::user_agent::Platform::SMB_ANDROID
+        );
+        assert!(biz_profile.include_web_info);
+        assert_eq!(biz_profile.web_sub_platform, WebSubPlatform::WEB_BROWSER);
+        assert_eq!(biz_profile.os_version, "13");
+
+        let reg_payload = |android_pairing: bool, business: bool| {
+            let mut device = Device::new();
+            device.set_device_props(device_props_override(android_pairing));
+            if let Some(profile) = client_profile_for_pairing(android_pairing, business) {
+                device.set_client_profile(profile);
+            }
+            device.get_client_payload()
+        };
+
+        let decode_props = |payload: &wa::ClientPayload| {
+            let bytes = payload
+                .device_pairing_data
+                .as_option()
+                .and_then(|reg| reg.device_props.as_deref())
+                .expect("registration device_props bytes");
+            wa::DeviceProps::decode_from_slice(bytes).expect("valid DeviceProps")
+        };
+
+        // 1. Default desktop/web registration payload
+        let web_payload = reg_payload(false, false);
+        assert_eq!(
+            web_payload.user_agent.as_option().and_then(|ua| ua.platform),
+            Some(wa::client_payload::user_agent::Platform::WEB)
+        );
+        assert_eq!(
+            web_payload
+                .web_info
+                .as_option()
+                .and_then(|info| info.web_sub_platform),
+            Some(WebSubPlatform::WEB_BROWSER)
+        );
+        let web_props = decode_props(&web_payload);
+        assert_eq!(
+            web_props.platform_type,
+            Some(wa::device_props::PlatformType::DESKTOP)
+        );
+
+        // 2. Standard Android View-Once registration payload
+        let android_payload = reg_payload(true, false);
+        assert_eq!(
+            android_payload
+                .user_agent
+                .as_option()
+                .and_then(|ua| ua.platform),
+            Some(wa::client_payload::user_agent::Platform::ANDROID)
+        );
+        assert!(android_payload.web_info.is_unset());
+        let android_props = decode_props(&android_payload);
+        assert_eq!(android_props.os.as_deref(), Some("Android"));
+        assert_eq!(
+            android_props.platform_type,
+            Some(wa::device_props::PlatformType::ANDROID_PHONE)
+        );
+
+        // 3. WhatsApp Business SMB Android View-Once registration payload
+        let biz_payload = reg_payload(true, true);
+        assert_eq!(
+            biz_payload.user_agent.as_option().and_then(|ua| ua.platform),
+            Some(wa::client_payload::user_agent::Platform::SMB_ANDROID)
+        );
+        assert_eq!(
+            biz_payload
+                .web_info
+                .as_option()
+                .and_then(|info| info.web_sub_platform),
+            Some(WebSubPlatform::WEB_BROWSER)
+        );
+        let biz_props = decode_props(&biz_payload);
+        assert_eq!(biz_props.os.as_deref(), Some("Android"));
+        assert_eq!(
+            biz_props.platform_type,
+            Some(wa::device_props::PlatformType::ANDROID_PHONE)
+        );
+    }
+
+    #[test]
     fn view_once_recursive_unwrap_and_ptv_detection() {
         let wrap = |inner: wa::Message| {
             let mut proto = wa::message::FutureProofMessage::default();
@@ -21458,7 +21491,6 @@ mod receipt_tests {
             sticker_pace: Default::default(),
             gb: crate::gb::GbWorkerConfig::default(),
             deferred_receipts: HashMap::new(),
-            pending_view_once_recovery: HashMap::new(),
             sticker_failed: HashSet::new(),
             sticker_download_failed: HashSet::new(),
             sticker_resume: false,
@@ -22331,6 +22363,104 @@ mod receipt_tests {
                 media,
                 ..
             } if caption == "From history" && media.view_once
+        ));
+    }
+
+    #[test]
+    fn view_once_history_sync_and_backfill_keep_outgoing_as_phone_only() {
+        let view_once_photo = |caption: &str| {
+            let mut message = wa::Message::default();
+            message.view_once_message_v2 = MessageField::some({
+                let mut wrapper = wa::message::FutureProofMessage::default();
+                wrapper.message = MessageField::some({
+                    let mut inner = wa::Message::default();
+                    inner.image_message = MessageField::some({
+                        let mut img = wa::message::ImageMessage::default();
+                        img.mimetype = Some("image/jpeg".into());
+                        img.caption = Some(caption.into());
+                        img.view_once = Some(true);
+                        img.media_key = Some(vec![4u8; 32]);
+                        img.file_enc_sha256 = Some(vec![5u8; 32]);
+                        img.direct_path = Some("/v/t62.7118-24/history-once".into());
+                        img
+                    });
+                    inner
+                });
+                wrapper
+            });
+            message
+        };
+        let (mut worker, _events, _inbox, _wa) = worker();
+        worker.gb.preserve_view_once = true;
+        file_history_entries(
+            &mut worker,
+            vec![
+                history_entry(
+                    PEER,
+                    "hist-once-out",
+                    true,
+                    None,
+                    view_once_photo("Outgoing"),
+                    Vec::new(),
+                    None,
+                ),
+                history_entry(
+                    PEER,
+                    "hist-once-in",
+                    false,
+                    None,
+                    view_once_photo("Incoming"),
+                    Vec::new(),
+                    None,
+                ),
+            ],
+        );
+        let outgoing = worker
+            .archive
+            .message(PEER, "hist-once-out")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            outgoing.content,
+            Content::PhoneOnly {
+                view_once: true,
+                once: Some(crate::model::OnceMedia::Photo),
+                ..
+            }
+        ));
+        let incoming = worker
+            .archive
+            .message(PEER, "hist-once-in")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &incoming.content,
+            Content::Image { media, .. } if media.view_once
+        ));
+
+        // Re-running startup backfill must preserve the same from_me boundary.
+        worker.backfill();
+        let outgoing_after = worker
+            .archive
+            .message(PEER, "hist-once-out")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            outgoing_after.content,
+            Content::PhoneOnly {
+                view_once: true,
+                once: Some(crate::model::OnceMedia::Photo),
+                ..
+            }
+        ));
+        let incoming_after = worker
+            .archive
+            .message(PEER, "hist-once-in")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &incoming_after.content,
+            Content::Image { media, .. } if media.view_once
         ));
     }
 

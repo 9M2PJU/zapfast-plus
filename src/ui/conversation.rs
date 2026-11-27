@@ -8929,31 +8929,17 @@ fn content(
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         theme::text(ui, text, theme::regular(13.5), palette.secondary);
-                        if *view_once && !own && view.gb_preserve_view_once {
-                            ui.add_space(2.0);
-                            if view.connected
-                                && theme::soft_button(
-                                    ui,
-                                    &palette,
-                                    Some(Icon::Refresh),
-                                    "Buscar do celular",
-                                    false,
-                                )
-                                .clicked()
-                            {
-                                actions.push(Action::GbRecoverViewOnce {
-                                    chat: message.chat.clone(),
-                                    message: message.id.clone(),
-                                });
-                            }
-                            if !view.gb_view_once_android_pairing {
-                                theme::text(
-                                    ui,
-                                    "Dica: ative o modo Android em Configurações > GB e refaça o pareamento.",
-                                    theme::regular(11.5),
-                                    palette.dim,
-                                );
-                            }
+                        if *view_once
+                            && !own
+                            && view.gb_preserve_view_once
+                            && !view.gb_view_once_android_pairing
+                        {
+                            theme::text(
+                                ui,
+                                "Para receber mídias de visualização única ao vivo no PC, ative o modo Android em Configurações > GB e refaça o pareamento.",
+                                theme::regular(11.5),
+                                palette.dim,
+                            );
                         }
                     });
                 },

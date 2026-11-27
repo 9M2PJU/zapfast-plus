@@ -100,8 +100,10 @@ pub struct GbWorkerConfig {
     pub send_images_hd: bool,
     /// Preserve and decrypt View-Once media locally when media keys arrive.
     pub preserve_view_once: bool,
-    /// Pair fresh sessions with Android-companion DeviceProps (`PlatformType::ANDROID_PHONE`).
+    /// Pair fresh sessions with Android native ClientProfile and DeviceProps (`PlatformType::ANDROID_PHONE`).
     pub view_once_android_pairing: bool,
+    /// Use `ClientProfile::smb_android` (with `WebSubPlatform::WEB_BROWSER`) when primary phone runs WhatsApp Business.
+    pub view_once_android_business: bool,
 }
 
 /// Persistent GBWhatsApp-inspired settings stored under `settings.json -> "gb"`.
@@ -131,8 +133,10 @@ pub struct GbSettings {
     pub preserve_view_once: bool,
     /// View-Once mask: require clicking a preserved view-once card before revealing its preview inline.
     pub view_once_reveal_on_click: bool,
-    /// View-Once pairing compatibility: advertise `PlatformType::ANDROID_PHONE` ("Android") on fresh pairing.
+    /// View-Once pairing compatibility: register fresh sessions with Android ClientProfile and `PlatformType::ANDROID_PHONE`.
     pub view_once_android_pairing: bool,
+    /// View-Once pairing compatibility for WhatsApp Business accounts (`Platform::SMB_ANDROID` + `web_info`).
+    pub view_once_android_business: bool,
 
     // --- Mensagens e produtividade (11-20) ---
     /// 11. Scheduled messages queued for automatic dispatch.
@@ -198,6 +202,7 @@ impl Default for GbSettings {
             preserve_view_once: true,
             view_once_reveal_on_click: true,
             view_once_android_pairing: false,
+            view_once_android_business: false,
             scheduled_messages: Vec::new(),
             auto_reply_enabled: false,
             auto_reply_rules: Vec::new(),
@@ -245,6 +250,7 @@ impl GbSettings {
             send_images_hd: self.send_images_hd,
             preserve_view_once: self.preserve_view_once,
             view_once_android_pairing: self.view_once_android_pairing,
+            view_once_android_business: self.view_once_android_business,
         }
     }
 
@@ -850,26 +856,32 @@ mod tests {
         let worker_default = GbWorkerConfig::default();
         assert!(!worker_default.preserve_view_once);
         assert!(!worker_default.view_once_android_pairing);
+        assert!(!worker_default.view_once_android_business);
 
         let mut settings = GbSettings::default();
         assert!(settings.preserve_view_once);
         assert!(settings.view_once_reveal_on_click);
         assert!(!settings.view_once_android_pairing);
+        assert!(!settings.view_once_android_business);
 
         let cfg = settings.worker_config();
         assert!(cfg.preserve_view_once);
         assert!(!cfg.view_once_android_pairing);
+        assert!(!cfg.view_once_android_business);
 
         settings.preserve_view_once = false;
         settings.view_once_android_pairing = true;
+        settings.view_once_android_business = true;
         let cfg = settings.worker_config();
         assert!(!cfg.preserve_view_once);
         assert!(cfg.view_once_android_pairing);
+        assert!(cfg.view_once_android_business);
 
         // Older settings.json without the new fields deserializes cleanly via #[serde(default)].
         let parsed: GbSettings = serde_json::from_str("{}").unwrap();
         assert!(parsed.preserve_view_once);
         assert!(parsed.view_once_reveal_on_click);
         assert!(!parsed.view_once_android_pairing);
+        assert!(!parsed.view_once_android_business);
     }
 }

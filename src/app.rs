@@ -9051,10 +9051,6 @@ impl App {
                     self.actions.push(Action::CloseImagePreview);
                 }
             }
-            Action::GbRecoverViewOnce { chat, message } => {
-                self.backend.send(Command::RecoverViewOnce { chat, message });
-                self.toast("Solicitando sincronização da visualização única ao celular…");
-            }
             Action::PlayVoice { message, path } => self.play_voice(message, path),
             Action::PlayVideo { message, path } => self.play_video(message, path),
             Action::PlayVideoWhenDownloaded(message) => {

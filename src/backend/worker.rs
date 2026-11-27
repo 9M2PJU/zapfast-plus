@@ -1088,6 +1088,7 @@ pub async fn run(
         sticker_pace: Default::default(),
         gb: initial_gb,
         deferred_receipts: HashMap::new(),
+        pending_view_once_recovery: HashMap::new(),
         sticker_failed: HashSet::new(),
         sticker_download_failed: HashSet::new(),
         sticker_resume: false,
@@ -1707,6 +1708,9 @@ struct Worker {
     gb: crate::gb::GbWorkerConfig,
     /// Unread incoming message ids held back when `read_receipts_on_reply` is active.
     deferred_receipts: HashMap<ChatId, Vec<(String, String)>>,
+    /// Chats with a recent `UnavailableType::ViewOnce` live stub awaiting
+    /// on-demand history sync recovery from the primary phone.
+    pending_view_once_recovery: HashMap<ChatId, (String, i64)>,
     /// Recent stickers whose download failed this session, not asked again.
     sticker_failed: HashSet<String>,
     /// Chat stickers whose picker download failed this session, not asked
@@ -4859,6 +4863,7 @@ impl Worker {
         self.older_ids_match = false;
         self.forward_queue = None;
         self.pending_older.clear();
+        self.pending_view_once_recovery.clear();
         self.pending_avatars.clear();
         // A star request belongs to the account that just left. A task that
         // finishes after logout must not write the next account, whose
@@ -5683,6 +5688,21 @@ impl Worker {
             // link expires or is invalidated after being opened on the phone.
             self.download_media(chat.clone(), id.clone(), None, false);
         }
+        if self.gb.preserve_view_once
+            && let Some((stub_id, stub_ts)) = self.pending_view_once_recovery.get(&chat)
+            && stub_id != &id
+            && info.timestamp.timestamp() >= *stub_ts
+        {
+            self.pending_view_once_recovery.remove(&chat);
+            self.trigger_view_once_history_recovery(
+                &chat,
+                &id,
+                from_me,
+                info.timestamp.timestamp(),
+                10,
+                Duration::from_millis(500),
+            );
+        }
         if sent_elsewhere {
             self.settle_early_receipts(&chat, &id);
         }
@@ -6248,10 +6268,59 @@ impl Worker {
         };
         let id = row.id.clone();
         let chat = row.chat.clone();
+        let timestamp = row.timestamp;
         self.archive_list_message(list, row, None, push_name.as_deref(), false);
+        if unavailable == wa_events::UnavailableType::ViewOnce
+            && self.gb.preserve_view_once
+            && !from_me
+        {
+            self.pending_view_once_recovery
+                .insert(chat.clone(), (id.clone(), timestamp));
+            self.trigger_view_once_history_recovery(
+                &chat,
+                "",
+                false,
+                timestamp.saturating_add(60),
+                10,
+                Duration::from_secs(2),
+            );
+        }
         if from_me {
             self.settle_early_receipts(&chat, &id);
         }
+    }
+
+    /// Requests a small on-demand history sync chunk from the primary phone
+    /// to recover an incoming view-once placeholder whose live fanout arrived
+    /// without media keys (`UnavailableType::ViewOnce`).
+    fn trigger_view_once_history_recovery(
+        &self,
+        chat: &str,
+        anchor_id: &str,
+        anchor_from_me: bool,
+        anchor_ts: i64,
+        count: i32,
+        delay: Duration,
+    ) {
+        let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(chat)) else {
+            return;
+        };
+        let anchor_id = anchor_id.to_owned();
+        let has_anchor = !anchor_id.is_empty();
+        tokio::spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            match client
+                .fetch_message_history(&jid, &anchor_id, anchor_from_me, anchor_ts, count)
+                .await
+            {
+                Ok(_) => log::info!(
+                    "view-once history recovery: requested from phone (anchor_present={has_anchor}, count={count})"
+                ),
+                Err(error) => log::debug!("view-once history recovery request failed: {error}"),
+            }
+        });
     }
 
     /// Archives a message and emits chat and row updates.
@@ -6593,7 +6662,14 @@ impl Worker {
         parsed: ParsedHistory,
         metadata: bool,
     ) -> Vec<(ChatId, usize, Option<bool>)> {
-        self.in_one_commit(|worker| worker.file_history(parsed, metadata))
+        let (filed, view_once_downloads) =
+            self.in_one_commit(|worker| worker.file_history(parsed, metadata));
+        if self.gb.preserve_view_once && self.client.is_some() {
+            for (chat, id) in view_once_downloads {
+                self.download_media(chat, id, None, false);
+            }
+        }
+        filed
     }
 
     /// Runs `work` with its archive writes committed together at the end.
@@ -6626,10 +6702,11 @@ impl Worker {
         &mut self,
         parsed: ParsedHistory,
         metadata: bool,
-    ) -> Vec<(ChatId, usize, Option<bool>)> {
+    ) -> (Vec<(ChatId, usize, Option<bool>)>, Vec<(ChatId, String)>) {
         // Chats whose listed pictures, documents or links changed, told
         // once each rather than once per imported message.
         let mut media_changed_in: HashSet<ChatId> = HashSet::new();
+        let mut view_once_downloads: Vec<(ChatId, String)> = Vec::new();
         for (lid, pn) in &parsed.lids {
             if let (Some(lid), Some(pn)) = (Self::jid_of(lid), Self::jid_of(pn)) {
                 self.learn_pair(&lid, &pn);
@@ -6914,6 +6991,7 @@ impl Worker {
                 let mut keep_raw = false;
                 let mut existed = false;
                 let mut live_location_changed = false;
+                let mut view_once_upgraded = false;
                 let existing = self.archive.message(&id, &row.id).ok().flatten();
                 // A transcript already on screen is not paged again, so a
                 // status history moves forward, such as a voice message the
@@ -6928,9 +7006,12 @@ impl Worker {
                     existed = true;
                     row.content.keep_local_paths(&existing.content);
                     keep_live_location_notice(&mut row.content, &existing);
-                    // A repeated original must not undo a later edit or revoke.
+                    // A repeated original must not undo a later edit, revoke,
+                    // or already-preserved view-once media.
                     if (existing.edited && !row.edited)
                         || matches!(existing.content, Content::Revoked)
+                        || (existing.content.is_view_once_media()
+                            && !row.content.is_view_once_media())
                     {
                         row.content = existing.content.clone();
                         row.edited = existing.edited;
@@ -6939,6 +7020,13 @@ impl Worker {
                         row.thumbnail = existing.thumbnail.clone();
                         keep_raw = true;
                     }
+                    view_once_upgraded = matches!(
+                        existing.content,
+                        Content::PhoneOnly {
+                            view_once: true,
+                            ..
+                        }
+                    ) && row.content.is_view_once_media();
                     live_location_changed = matches!(
                         (&existing.content, &row.content),
                         (Content::LiveLocation { .. }, Content::LiveLocation { .. })
@@ -6951,8 +7039,30 @@ impl Worker {
                     failed += 1;
                     log::warn!("could not store a history message: {error}");
                 } else {
-                    if live_location_changed || status_advanced {
+                    if view_once_upgraded {
+                        if self
+                            .pending_view_once_recovery
+                            .get(&id)
+                            .is_some_and(|(stub_id, _)| stub_id == &row.id)
+                        {
+                            self.pending_view_once_recovery.remove(&id);
+                        }
+                        log::info!(
+                            "view-once history recovery: upgraded placeholder from phone history"
+                        );
+                    }
+                    if live_location_changed || status_advanced || view_once_upgraded {
                         self.emit_message(&id, &row.id);
+                    }
+                    if self.gb.preserve_view_once
+                        && row.content.is_view_once_media()
+                        && row
+                            .content
+                            .media()
+                            .is_some_and(|media| media.path.is_none())
+                        && (view_once_upgraded || !metadata)
+                    {
+                        view_once_downloads.push((id.clone(), row.id.clone()));
                     }
                     self.retire_local_call_twins(&row);
                     if existed {
@@ -7094,7 +7204,7 @@ impl Worker {
         for chat in media_changed_in {
             self.emit(Event::ChatSharedChanged(chat));
         }
-        filed
+        (filed, view_once_downloads)
     }
 
     /// Completes the requests an on-demand history chunk answers. `session`
@@ -8898,6 +9008,42 @@ impl Worker {
                         log::debug!("status read receipt not sent: {error}");
                     }
                 });
+            }
+            Command::RecoverViewOnce { chat, message } => {
+                let target_ts = self
+                    .archive
+                    .message(&chat, &message)
+                    .ok()
+                    .flatten()
+                    .map(|row| row.timestamp);
+                if let Some(ts) = target_ts
+                    && let Ok(Some((anchor_id, anchor_from_me, anchor_ts))) =
+                        self.archive.newer_anchor_after(&chat, ts, &message)
+                {
+                    self.trigger_view_once_history_recovery(
+                        &chat,
+                        &anchor_id,
+                        anchor_from_me,
+                        anchor_ts,
+                        15,
+                        Duration::ZERO,
+                    );
+                } else {
+                    let ts = target_ts
+                        .unwrap_or_else(crate::util::now)
+                        .max(crate::util::now())
+                        .saturating_add(60);
+                    self.pending_view_once_recovery
+                        .insert(chat.clone(), (message, target_ts.unwrap_or_else(crate::util::now)));
+                    self.trigger_view_once_history_recovery(
+                        &chat,
+                        "",
+                        false,
+                        ts,
+                        10,
+                        Duration::ZERO,
+                    );
+                }
             }
             Command::GifResults {
                 query,
@@ -21312,6 +21458,7 @@ mod receipt_tests {
             sticker_pace: Default::default(),
             gb: crate::gb::GbWorkerConfig::default(),
             deferred_receipts: HashMap::new(),
+            pending_view_once_recovery: HashMap::new(),
             sticker_failed: HashSet::new(),
             sticker_download_failed: HashSet::new(),
             sticker_resume: false,

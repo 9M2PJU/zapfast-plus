@@ -1205,6 +1205,12 @@ pub enum Command {
         id: String,
         sender: String,
     },
+    /// Requests on-demand history sync from the primary phone to recover an
+    /// incoming view-once placeholder.
+    RecoverViewOnce {
+        chat: ChatId,
+        message: String,
+    },
 }
 
 #[derive(Debug)]

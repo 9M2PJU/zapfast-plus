@@ -174,6 +174,22 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
                     &crate::i18n::gettext(locale, "Waiting for a code from WhatsApp…"),
                 );
             }
+            ui.add_space(8.0);
+            let mut android_pairing = app.settings.gb.view_once_android_pairing;
+            let cb = ui
+                .checkbox(
+                    &mut android_pairing,
+                    egui::RichText::new("Pareamento compatível com visualização única (modo Android)")
+                        .font(theme::regular(12.0))
+                        .color(palette.secondary),
+                )
+                .on_hover_text(
+                    "Registra este PC como dispositivo conectado Android (Chrome (Android)) para receber mídias de visualização única.",
+                );
+            if cb.changed() {
+                app.settings.gb.view_once_android_pairing = android_pairing;
+                app.actions.push(Action::GbSyncSettings);
+            }
         }
     }
     super::accounts::login_choices(app, ui);

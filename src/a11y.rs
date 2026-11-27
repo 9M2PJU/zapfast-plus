@@ -196,14 +196,24 @@ pub fn content_description(locale: Locale, content: &Content, text: &str) -> Str
     let seconds = |seconds: &Option<u32>| seconds.map(crate::util::duration).unwrap_or_default();
     match content {
         Content::Text { .. } | Content::Interactive { .. } => text.to_owned(),
-        Content::Image { .. } => join(vec![gettext(locale, "Photo").into_owned(), text.to_owned()]),
+        Content::Image { media, .. } => {
+            let label = if media.view_once {
+                gettext(locale, "View once photo").into_owned()
+            } else {
+                gettext(locale, "Photo").into_owned()
+            };
+            join(vec![label, text.to_owned()])
+        }
         Content::Video {
+            media,
             seconds: length,
             gif,
             note,
             ..
         } => {
-            let label = if *gif {
+            let label = if media.view_once {
+                gettext(locale, "View once video").into_owned()
+            } else if *gif {
                 gettext(locale, "GIF").into_owned()
             } else if *note {
                 gettext(locale, "Video message").into_owned()
@@ -213,14 +223,16 @@ pub fn content_description(locale: Locale, content: &Content, text: &str) -> Str
             join(vec![label, seconds(length), text.to_owned()])
         }
         Content::Audio {
+            media,
             seconds: length,
             voice_note,
             ..
         } => {
-            let label = if *voice_note {
-                gettext(locale, "Voice message").into_owned()
-            } else {
-                gettext(locale, "Audio").into_owned()
+            let label = match (media.view_once, *voice_note) {
+                (true, true) => gettext(locale, "View once voice message").into_owned(),
+                (true, false) => gettext(locale, "View once audio").into_owned(),
+                (false, true) => gettext(locale, "Voice message").into_owned(),
+                (false, false) => gettext(locale, "Audio").into_owned(),
             };
             join(vec![label, seconds(length)])
         }
@@ -391,6 +403,7 @@ mod tests {
             width: None,
             height: None,
             path: None,
+            view_once: false,
             state: MediaState::Idle,
             album: None,
         }
@@ -683,6 +696,42 @@ mod tests {
                 view_once: false,
                 live_location: false,
                 once: None,
+            },
+            Content::Image {
+                caption: None,
+                media: Media {
+                    view_once: true,
+                    ..media()
+                },
+                motion: None,
+            },
+            Content::Video {
+                caption: None,
+                media: Media {
+                    view_once: true,
+                    ..media()
+                },
+                seconds: None,
+                gif: false,
+                note: false,
+            },
+            Content::Audio {
+                media: Media {
+                    view_once: true,
+                    ..media()
+                },
+                seconds: None,
+                voice_note: true,
+                waveform: Vec::new(),
+            },
+            Content::Audio {
+                media: Media {
+                    view_once: true,
+                    ..media()
+                },
+                seconds: None,
+                voice_note: false,
+                waveform: Vec::new(),
             },
         ];
         for content in &cases {

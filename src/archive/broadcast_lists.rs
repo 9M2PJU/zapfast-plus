@@ -328,6 +328,7 @@ mod tests {
             motion: None,
             caption: caption.map(Into::into),
             media: Media {
+                view_once: false,
                 mime: "image/jpeg".into(),
                 size: 10,
                 width: None,

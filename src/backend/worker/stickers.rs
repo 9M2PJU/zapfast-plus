@@ -1308,6 +1308,7 @@ mod tests {
         let mut message = crate::archive::tests::message(chat, id, at, true);
         message.content = Content::Sticker {
             media: Media {
+                view_once: false,
                 mime: "image/webp".into(),
                 size: 100,
                 width: Some(512),
@@ -1674,6 +1675,7 @@ mod tests {
         let mut message = crate::archive::tests::message(chat, id, at, false);
         message.content = Content::Sticker {
             media: Media {
+                view_once: false,
                 mime: "image/webp".into(),
                 size: bytes.len() as u64,
                 width: Some(512),

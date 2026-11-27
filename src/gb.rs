@@ -98,6 +98,10 @@ pub struct GbWorkerConfig {
     pub anti_delete_status: bool,
     pub anonymous_status_view: bool,
     pub send_images_hd: bool,
+    /// Preserve and decrypt View-Once media locally when media keys arrive.
+    pub preserve_view_once: bool,
+    /// Pair fresh sessions with Android-companion DeviceProps (`PlatformType::ANDROID_PHONE`).
+    pub view_once_android_pairing: bool,
 }
 
 /// Persistent GBWhatsApp-inspired settings stored under `settings.json -> "gb"`.
@@ -123,6 +127,12 @@ pub struct GbSettings {
     pub privacy_blur_mode: bool,
     /// 8b. Also obscure open conversation bubbles while privacy blur is active.
     pub privacy_blur_messages: bool,
+    /// View-Once preservation: decrypt and store incoming view-once media locally when media keys arrive.
+    pub preserve_view_once: bool,
+    /// View-Once mask: require clicking a preserved view-once card before revealing its preview inline.
+    pub view_once_reveal_on_click: bool,
+    /// View-Once pairing compatibility: advertise `PlatformType::ANDROID_PHONE` ("Android") on fresh pairing.
+    pub view_once_android_pairing: bool,
 
     // --- Mensagens e produtividade (11-20) ---
     /// 11. Scheduled messages queued for automatic dispatch.
@@ -185,6 +195,9 @@ impl Default for GbSettings {
             anonymous_status_view: true,
             privacy_blur_mode: false,
             privacy_blur_messages: false,
+            preserve_view_once: true,
+            view_once_reveal_on_click: true,
+            view_once_android_pairing: false,
             scheduled_messages: Vec::new(),
             auto_reply_enabled: false,
             auto_reply_rules: Vec::new(),
@@ -230,6 +243,8 @@ impl GbSettings {
             anti_delete_status: self.anti_delete_status,
             anonymous_status_view: self.anonymous_status_view || self.ghost_mode,
             send_images_hd: self.send_images_hd,
+            preserve_view_once: self.preserve_view_once,
+            view_once_android_pairing: self.view_once_android_pairing,
         }
     }
 
@@ -276,6 +291,8 @@ pub struct GbRuntimeState {
     pub pending_read_receipts: HashSet<ChatId>,
     /// Messages whose sender sent a REVOKE while `anti_delete_messages` was on (#5).
     pub revoked_preserved: HashSet<(ChatId, String)>,
+    /// Preserved view-once messages revealed in the current session.
+    pub revealed_view_once: HashSet<(ChatId, String)>,
     /// Captured status updates (`status@broadcast`) newest first (#6, #7, #21).
     pub statuses: Vec<StatusEntry>,
     /// Inline translation results keyed by `(chat_id, message_id)` (#16).
@@ -826,5 +843,33 @@ mod tests {
         settings.hide_second_tick = false;
         settings.ghost_mode = true;
         assert!(settings.worker_config().hide_second_tick);
+    }
+
+    #[test]
+    fn view_once_gb_settings_defaults_and_worker_config() {
+        let worker_default = GbWorkerConfig::default();
+        assert!(!worker_default.preserve_view_once);
+        assert!(!worker_default.view_once_android_pairing);
+
+        let mut settings = GbSettings::default();
+        assert!(settings.preserve_view_once);
+        assert!(settings.view_once_reveal_on_click);
+        assert!(!settings.view_once_android_pairing);
+
+        let cfg = settings.worker_config();
+        assert!(cfg.preserve_view_once);
+        assert!(!cfg.view_once_android_pairing);
+
+        settings.preserve_view_once = false;
+        settings.view_once_android_pairing = true;
+        let cfg = settings.worker_config();
+        assert!(!cfg.preserve_view_once);
+        assert!(cfg.view_once_android_pairing);
+
+        // Older settings.json without the new fields deserializes cleanly via #[serde(default)].
+        let parsed: GbSettings = serde_json::from_str("{}").unwrap();
+        assert!(parsed.preserve_view_once);
+        assert!(parsed.view_once_reveal_on_click);
+        assert!(!parsed.view_once_android_pairing);
     }
 }

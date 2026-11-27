@@ -815,6 +815,25 @@ fn app_version() -> wa::device_props::AppVersion {
     }
 }
 
+/// Device properties sent during registration/pairing.
+/// When `android_pairing` is enabled, advertises an Android companion so
+/// WhatsApp's fanout keeps sending View-Once media ciphertexts alongside the
+/// unavailable marker (requires fresh pairing; `whatsapp-rust` keeps the
+/// QR/pair-code `companion_platform_id` on `'1'` automatically).
+fn device_props_override(android_pairing: bool) -> DevicePropsOverride {
+    if android_pairing {
+        DevicePropsOverride::new()
+            .with_os("Android")
+            .with_version(app_version())
+            .with_platform_type(wa::device_props::PlatformType::ANDROID_PHONE)
+    } else {
+        DevicePropsOverride::new()
+            .with_os(device_name())
+            .with_version(app_version())
+            .with_platform_type(wa::device_props::PlatformType::DESKTOP)
+    }
+}
+
 /// Stable sticker hash across messages and the phone's recent list.
 fn sticker_hash(sha256: Option<&[u8]>, enc_sha256: Option<&[u8]>) -> Option<String> {
     let bytes = sha256
@@ -875,6 +894,7 @@ pub async fn run(
     commands: mpsc::UnboundedSender<Command>,
     mut inbox: mpsc::UnboundedReceiver<Command>,
     waker: Waker,
+    initial_gb: crate::gb::GbWorkerConfig,
 ) {
     let archive = loop {
         let path = dirs.archive_db();
@@ -1066,7 +1086,7 @@ pub async fn run(
         emoji_cache: HashMap::new(),
         favorite_fetches: HashSet::new(),
         sticker_pace: Default::default(),
-        gb: crate::gb::GbWorkerConfig::default(),
+        gb: initial_gb,
         deferred_receipts: HashMap::new(),
         sticker_failed: HashSet::new(),
         sticker_download_failed: HashSet::new(),
@@ -1108,6 +1128,9 @@ pub async fn run(
     worker.backfill_media_albums();
     worker.backfill_video_notes();
     worker.backfill_view_once();
+    if worker.gb.preserve_view_once {
+        worker.upgrade_archived_view_once();
+    }
     worker.backfill_motion_photos();
     worker.backfill_hd_copies();
     worker.backfill_group_status_mentions();
@@ -2795,8 +2818,9 @@ impl Worker {
             let Ok(message) = wa::Message::decode_from_slice(&raw) else {
                 continue;
             };
-            let base = message.get_base_message();
-            let Some(mut content) = classify(&message) else {
+            let base = unwrap_view_once_base(&message);
+            let Some(mut content) = classify_with_options(&message, self.gb.preserve_view_once)
+            else {
                 continue;
             };
             let Ok(Some(existing)) = self.archive.message(&chat, &id) else {
@@ -2891,6 +2915,9 @@ impl Worker {
     /// download, into the view-once placeholder. Only rows without a local
     /// file change, and only their content: an edit flag stays as it was.
     fn backfill_view_once(&mut self) {
+        if self.gb.preserve_view_once {
+            return;
+        }
         const KEY: &str = "view_once_media";
         if self.archive.meta(KEY).ok().flatten().as_deref() == Some("1") {
             return;
@@ -2931,6 +2958,55 @@ impl Worker {
         let _ = self.archive.set_meta(KEY, "1");
         if updated > 0 {
             log::info!("marked {updated} archived messages as view once");
+            self.emit_chats();
+        }
+    }
+
+    /// Retroactively upgrades archived view-once placeholders whose stored raw
+    /// protobuf carries downloadable media keys into preserved view-once media.
+    fn upgrade_archived_view_once(&mut self) {
+        let rows = match self.archive.view_once_placeholders_with_raw() {
+            Ok(rows) => rows,
+            Err(error) => {
+                log::warn!("could not read archived view-once placeholders: {error}");
+                return;
+            }
+        };
+        let mut updated = 0;
+        for (chat, id, raw) in rows {
+            let Ok(message) = wa::Message::decode_from_slice(&raw) else {
+                continue;
+            };
+            let Some(mut content) = classify_with_options(&message, true) else {
+                continue;
+            };
+            if !content.is_view_once_media() {
+                continue;
+            }
+            let Ok(Some(existing)) = self.archive.message(&chat, &id) else {
+                continue;
+            };
+            content.keep_local_paths(&existing.content);
+            let base = unwrap_view_once_base(&message);
+            let thumbnail = thumbnail_of(base);
+            if self
+                .archive
+                .set_derived(
+                    &chat,
+                    &id,
+                    &content,
+                    &existing.mentions,
+                    thumbnail.as_deref(),
+                    existing.forwarded,
+                )
+                .is_ok()
+            {
+                updated += 1;
+                self.emit_message(&chat, &id);
+            }
+        }
+        if updated > 0 {
+            log::info!("upgraded {updated} archived view-once messages to preserved media");
             self.emit_chats();
         }
     }
@@ -3209,12 +3285,7 @@ impl Worker {
         };
         let bot = builder
             // WhatsApp reads the linked-device name, version, and icon at pairing.
-            .with_device_props(
-                DevicePropsOverride::new()
-                    .with_os(device_name())
-                    .with_version(app_version())
-                    .with_platform_type(wa::device_props::PlatformType::DESKTOP),
-            )
+            .with_device_props(device_props_override(self.gb.view_once_android_pairing))
             .with_event_handler(UiEvents {
                 sender,
                 generation: self.privacy_generation,
@@ -5339,7 +5410,7 @@ impl Worker {
             self.canonical(&info.source.sender)
         };
         let push_name = (!info.push_name.is_empty()).then(|| info.push_name.clone());
-        let base = message.get_base_message();
+        let base = unwrap_view_once_base(message);
         // Our phone's reaction to a contact's list message names the list,
         // and the message is in the chat with them.
         let chat = if from_me
@@ -5451,10 +5522,11 @@ impl Worker {
                 Some(Type::MESSAGE_EDIT) => {
                     self.edits.remove(&(chat.clone(), target.clone()));
                     if let Some(edited) = protocol.edited_message.as_option()
-                        && let Some(mut content) = classify(edited)
+                        && let Some(mut content) =
+                            classify_with_options(edited, self.gb.preserve_view_once)
                     {
-                        let mentions =
-                            self.mentions_of(&recorded_mention_ids(edited.get_base_message()));
+                        let mentions = self
+                            .mentions_of(&recorded_mention_ids(unwrap_view_once_base(edited)));
                         // Preserve downloaded media when updating a caption.
                         let existing = self.archive.message(&chat, &target).ok().flatten();
                         if let Some(existing) = &existing {
@@ -5527,7 +5599,7 @@ impl Worker {
             self.file_motion_clip(&chat, &parent, &sender, &clip);
             return;
         }
-        let Some(mut content) = classify(message) else {
+        let Some(mut content) = classify_with_options(message, self.gb.preserve_view_once) else {
             return;
         };
         if let Content::PhoneOnly { live_location, .. } = &mut content
@@ -5592,6 +5664,25 @@ impl Worker {
             push_name.as_deref(),
             poll_baseline,
         );
+        if self.gb.preserve_view_once
+            && self.client.is_some()
+            && self
+                .archive
+                .message(&chat, &id)
+                .ok()
+                .flatten()
+                .is_some_and(|stored| {
+                    stored.content.is_view_once_media()
+                        && stored
+                            .content
+                            .media()
+                            .is_some_and(|media| media.path.is_none())
+                })
+        {
+            // Eagerly decrypt and cache view-once media before WhatsApp's CDN
+            // link expires or is invalidated after being opened on the phone.
+            self.download_media(chat.clone(), id.clone(), None, false);
+        }
         if sent_elsewhere {
             self.settle_early_receipts(&chat, &id);
         }
@@ -6438,7 +6529,11 @@ impl Worker {
             }
         }
         let compressed = lazy.compressed_bytes().clone();
-        let parsed = tokio::task::spawn_blocking(move || parse_history(&compressed)).await;
+        let preserve_view_once = self.gb.preserve_view_once;
+        let parsed = tokio::task::spawn_blocking(move || {
+            parse_history_with_options(&compressed, preserve_view_once)
+        })
+        .await;
         match parsed {
             Ok(Ok(parsed)) => {
                 if on_demand {
@@ -6704,7 +6799,7 @@ impl Worker {
                         unopened += 1;
                         continue;
                     };
-                    if !fill_from_edit(&mut message, &body, secret) {
+                    if !fill_from_edit(&mut message, &body, secret, self.gb.preserve_view_once) {
                         unopened += 1;
                         continue;
                     }
@@ -8543,7 +8638,18 @@ impl Worker {
                 receipts,
             } => {
                 self.store_played(&chat, &message);
-                if receipts && !self.gb.ghost_mode && !self.gb.hide_second_tick {
+                let suppress_view_once = self.gb.preserve_view_once
+                    && self
+                        .archive
+                        .message(&chat, &message)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|row| row.content.is_view_once_media());
+                if receipts
+                    && !suppress_view_once
+                    && !self.gb.ghost_mode
+                    && !self.gb.hide_second_tick
+                {
                     self.mark_played(chat, message, sender);
                 }
             }
@@ -8732,7 +8838,27 @@ impl Worker {
             Command::SetGbConfig(cfg) => {
                 let prev_passive =
                     self.gb.freeze_last_seen || self.gb.hide_second_tick || self.gb.ghost_mode;
+                let prev_preserve_view_once = self.gb.preserve_view_once;
+                let prev_android_pairing = self.gb.view_once_android_pairing;
                 self.gb = cfg;
+                if !prev_preserve_view_once && self.gb.preserve_view_once {
+                    self.upgrade_archived_view_once();
+                }
+                if prev_android_pairing != self.gb.view_once_android_pairing
+                    && self.handle.is_some()
+                    && self.me_pn.is_none()
+                    && self.me_lid.is_none()
+                    && self
+                        .client
+                        .as_ref()
+                        .is_some_and(|client| client.pn().is_none() && client.lid().is_none())
+                {
+                    self.qr = None;
+                    self.pair_code = None;
+                    self.pairing_phone = None;
+                    self.stop_bot().await;
+                    self.start_bot().await;
+                }
                 let now_passive =
                     self.gb.freeze_last_seen || self.gb.hide_second_tick || self.gb.ghost_mode;
                 if now_passive {
@@ -10536,7 +10662,7 @@ impl Worker {
             );
             return;
         };
-        let original = message.get_base_message();
+        let original = unwrap_view_once_base(&message);
         let base = match interactive::image_at(original, card) {
             Some(image) => {
                 let mut proto = wa::Message::default();
@@ -12827,6 +12953,7 @@ fn media(
         height,
         album: None,
         path: None,
+        view_once: false,
         state: Default::default(),
     }
 }
@@ -13182,17 +13309,168 @@ fn sticker_of(base: &wa::Message) -> Option<&wa::message::StickerMessage> {
     })
 }
 
+/// Maximum wrapper nesting peeled by [`unwrap_view_once_base`] and
+/// [`is_view_once_message`].
+const MAX_WRAPPER_DEPTH: usize = 16;
+
+/// Unwraps message wrappers in a loop regardless of nesting order
+/// (`device_sent_message`, `ephemeral_message`, `view_once_message`,
+/// `view_once_message_v2`, `view_once_message_v2_extension`,
+/// `document_with_caption_message`, `edited_message`).
+fn unwrap_view_once_base(mut message: &wa::Message) -> &wa::Message {
+    for _ in 0..MAX_WRAPPER_DEPTH {
+        let next = message
+            .device_sent_message
+            .as_option()
+            .and_then(|wrapper| wrapper.message.as_option())
+            .or_else(|| {
+                message
+                    .ephemeral_message
+                    .as_option()
+                    .and_then(|wrapper| wrapper.message.as_option())
+            })
+            .or_else(|| {
+                message
+                    .view_once_message
+                    .as_option()
+                    .and_then(|wrapper| wrapper.message.as_option())
+            })
+            .or_else(|| {
+                message
+                    .view_once_message_v2
+                    .as_option()
+                    .and_then(|wrapper| wrapper.message.as_option())
+            })
+            .or_else(|| {
+                message
+                    .view_once_message_v2_extension
+                    .as_option()
+                    .and_then(|wrapper| wrapper.message.as_option())
+            })
+            .or_else(|| {
+                message
+                    .document_with_caption_message
+                    .as_option()
+                    .and_then(|wrapper| wrapper.message.as_option())
+            })
+            .or_else(|| {
+                message
+                    .edited_message
+                    .as_option()
+                    .and_then(|wrapper| wrapper.message.as_option())
+            });
+        match next {
+            Some(inner) => message = inner,
+            None => break,
+        }
+    }
+    message
+}
+
+/// Detects view-once on any wrapper layer (`view_once_message`,
+/// `view_once_message_v2`, `view_once_message_v2_extension`) at any nesting
+/// depth, or inline `view_once == Some(true)` on image, video, ptv, audio,
+/// or extended text payloads.
+fn is_view_once_message(message: &wa::Message) -> bool {
+    let mut current = message;
+    for _ in 0..MAX_WRAPPER_DEPTH {
+        if current.view_once_message.is_set()
+            || current.view_once_message_v2.is_set()
+            || current.view_once_message_v2_extension.is_set()
+        {
+            return true;
+        }
+        let next = current
+            .device_sent_message
+            .as_option()
+            .and_then(|wrapper| wrapper.message.as_option())
+            .or_else(|| {
+                current
+                    .ephemeral_message
+                    .as_option()
+                    .and_then(|wrapper| wrapper.message.as_option())
+            })
+            .or_else(|| {
+                current
+                    .document_with_caption_message
+                    .as_option()
+                    .and_then(|wrapper| wrapper.message.as_option())
+            })
+            .or_else(|| {
+                current
+                    .edited_message
+                    .as_option()
+                    .and_then(|wrapper| wrapper.message.as_option())
+            });
+        match next {
+            Some(inner) => current = inner,
+            None => break,
+        }
+    }
+    let base = unwrap_view_once_base(message);
+    base.image_message.as_option().and_then(|m| m.view_once) == Some(true)
+        || base.video_message.as_option().and_then(|m| m.view_once) == Some(true)
+        || base.ptv_message.as_option().and_then(|m| m.view_once) == Some(true)
+        || base.audio_message.as_option().and_then(|m| m.view_once) == Some(true)
+        || base
+            .extended_text_message
+            .as_option()
+            .and_then(|m| m.view_once)
+            == Some(true)
+}
+
+/// Whether an unwrapped media message satisfies `whatsapp-rust`'s download
+/// metadata contract (`DownloadUtils::validate_download_metadata`) with a
+/// 32-byte `media_key` and non-empty `direct_path` (or `static_url`).
+fn has_downloadable_media(base: &wa::Message) -> bool {
+    let valid = |downloadable: &dyn Downloadable| -> bool {
+        let has_location = downloadable
+            .direct_path()
+            .is_some_and(|path| !path.is_empty())
+            || downloadable.static_url().is_some_and(|url| !url.is_empty());
+        let has_key = downloadable.media_key().is_some_and(|key| key.len() == 32);
+        has_location
+            && has_key
+            && whatsapp_rust::wacore::download::DownloadUtils::validate_download_metadata(
+                downloadable,
+            )
+            .is_ok()
+    };
+    if let Some(image) = base.image_message.as_option() {
+        return valid(image);
+    }
+    if let Some(video) = base
+        .video_message
+        .as_option()
+        .or(base.ptv_message.as_option())
+    {
+        return valid(video);
+    }
+    if let Some(audio) = base.audio_message.as_option() {
+        return valid(audio);
+    }
+    false
+}
+
 /// Converts a protocol message to visible content, or `None` for internal
-/// traffic. Takes the whole message, wrappers included: view-once media
-/// arrives wrapped, and WhatsApp keeps it for the phone, so a linked device
-/// shows a placeholder instead of an attachment that cannot be fetched.
-fn classify(message: &wa::Message) -> Option<Content> {
-    let content = classify_base(message.get_base_message())?;
+/// traffic. Takes the whole message, wrappers included: when
+/// `preserve_view_once` is false (default), view-once media becomes a
+/// `PhoneOnly` placeholder; when true and media keys + path/url are present,
+/// keeps the full media `Content` flagged with `media.view_once = true`.
+fn classify_with_options(message: &wa::Message, preserve_view_once: bool) -> Option<Content> {
+    let base = unwrap_view_once_base(message);
+    let mut content = classify_base(base)?;
     // Interactive messages travel in the same wrapper, so only media turns
-    // into a placeholder.
-    if message.is_view_once()
+    // into a view-once attachment or placeholder.
+    if is_view_once_message(message)
         && let Some(kind) = crate::model::OnceMedia::of(&content)
     {
+        if preserve_view_once && has_downloadable_media(base) {
+            if let Some(media) = content.media_mut() {
+                media.view_once = true;
+            }
+            return Some(content);
+        }
         return Some(Content::PhoneOnly {
             view_once: true,
             live_location: false,
@@ -13200,6 +13478,14 @@ fn classify(message: &wa::Message) -> Option<Content> {
         });
     }
     Some(content)
+}
+
+/// Converts a protocol message to visible content, or `None` for internal
+/// traffic. Takes the whole message, wrappers included: view-once media
+/// arrives wrapped, and WhatsApp keeps it for the phone, so a linked device
+/// shows a placeholder instead of an attachment that cannot be fetched.
+fn classify(message: &wa::Message) -> Option<Content> {
+    classify_with_options(message, false)
 }
 
 /// [`classify`] for a message with its wrappers already removed.
@@ -14520,7 +14806,10 @@ pub(super) async fn file_outbound(
 }
 
 /// Decodes a history chunk off the worker thread.
-fn parse_history(compressed: &[u8]) -> Result<ParsedHistory, String> {
+fn parse_history_with_options(
+    compressed: &[u8],
+    preserve_view_once: bool,
+) -> Result<ParsedHistory, String> {
     let mut stream = HistorySyncStream::new(compressed, MAX_DECOMPRESSED);
     let mut chats = Vec::new();
     loop {
@@ -14529,7 +14818,10 @@ fn parse_history(compressed: &[u8]) -> Result<ParsedHistory, String> {
             Ok(None) => break,
             Err(error) => return Err(error.to_string()),
         };
-        chats.push(parse_conversation(conversation));
+        chats.push(parse_conversation_with_options(
+            conversation,
+            preserve_view_once,
+        ));
     }
     let remainder = stream.remainder().map_err(|error| error.to_string())?;
     let push_names = remainder
@@ -14553,11 +14845,16 @@ fn parse_history(compressed: &[u8]) -> Result<ParsedHistory, String> {
 /// Gives a history row opened from an encrypted edit the edited body, as a
 /// full snapshot: its content, reply, mentions and raw message, keeping the
 /// history entry's time and order. False when the body shows nothing.
-fn fill_from_edit(message: &mut ParsedMessage, body: &wa::Message, secret: Vec<u8>) -> bool {
-    let Some(content) = classify(body) else {
+fn fill_from_edit(
+    message: &mut ParsedMessage,
+    body: &wa::Message,
+    secret: Vec<u8>,
+    preserve_view_once: bool,
+) -> bool {
+    let Some(content) = classify_with_options(body, preserve_view_once) else {
         return false;
     };
-    let base = body.get_base_message();
+    let base = unwrap_view_once_base(body);
     message.content = content;
     message.quoted = history_quote(base);
     message.mentions = recorded_mention_ids(base);
@@ -14586,7 +14883,16 @@ fn history_quote(base: &wa::Message) -> Option<Quoted> {
 }
 
 /// Converts supported protocol message content into local display types, retaining quoted source metadata.
+#[cfg(test)]
 fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
+    parse_conversation_with_options(conversation, false)
+}
+
+/// Converts supported protocol message content into local display types, retaining quoted source metadata.
+fn parse_conversation_with_options(
+    conversation: wa::Conversation,
+    preserve_view_once: bool,
+) -> ParsedChat {
     let mut diagnostics = HistoryDiagnostics {
         entries: conversation.messages.len(),
         ..Default::default()
@@ -14652,7 +14958,7 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
         let from_me = key.from_me.unwrap_or(false);
         let timestamp = info.message_timestamp.unwrap_or(0) as i64;
         newest = newest.max(timestamp);
-        let base = original.get_base_message();
+        let base = unwrap_view_once_base(original);
         if let Some(protocol) = base.protocol_message.as_option()
             && protocol.r#type == Some(wa::message::protocol_message::Type::MESSAGE_EDIT)
         {
@@ -14698,7 +15004,7 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
         });
         let edited = snapshot.is_some() || original.edited_message.is_set();
         diagnostics.edit_snapshots += usize::from(snapshot.is_some());
-        let base = message.get_base_message();
+        let base = unwrap_view_once_base(message);
         if let Some(protocol) = base.protocol_message.as_option() {
             if protocol.r#type == Some(wa::message::protocol_message::Type::MESSAGE_EDIT) {
                 diagnostics.invalid_edits += 1;
@@ -14820,7 +15126,7 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
             Some((target, sealed)) => (target, true, Some(sealed)),
             None => (id, edited, None),
         };
-        let content = match classify(message) {
+        let content = match classify_with_options(message, preserve_view_once) {
             Some(content) => Some(content),
             // A placeholder the opened edit replaces.
             None if sealed.is_some() => Some(Content::Unsupported {
@@ -14833,14 +15139,20 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
             continue;
         };
         // Normalizing an edit must not remove an outer view-once restriction.
-        if original.is_view_once()
+        if is_view_once_message(original)
             && let Some(kind) = crate::model::OnceMedia::of(&content)
         {
-            content = Content::PhoneOnly {
-                view_once: true,
-                live_location: false,
-                once: Some(kind),
-            };
+            if preserve_view_once && has_downloadable_media(unwrap_view_once_base(message)) {
+                if let Some(media) = content.media_mut() {
+                    media.view_once = true;
+                }
+            } else {
+                content = Content::PhoneOnly {
+                    view_once: true,
+                    live_location: false,
+                    once: Some(kind),
+                };
+            }
         }
         if matches!(content, Content::LiveLocation { .. })
             && let Some(last) = info.final_live_location.as_option()
@@ -14917,7 +15229,7 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
             mentions: recorded_mention_ids(base),
             forwarded: forwarded_of(base),
             thumbnail: thumbnail_of(base),
-            raw: if original.is_view_once() {
+            raw: if is_view_once_message(original) {
                 original
             } else {
                 message
@@ -18212,6 +18524,333 @@ mod tests {
         );
     }
 
+    #[test]
+    fn view_once_device_props_override_chooses_android_phone_or_desktop() {
+        let desktop = device_props_override(false);
+        assert_eq!(desktop.os.as_deref(), Some(device_name().as_str()));
+        assert_eq!(
+            desktop.platform_type,
+            Some(wa::device_props::PlatformType::DESKTOP)
+        );
+        assert_eq!(desktop.version, Some(app_version()));
+
+        let android = device_props_override(true);
+        assert_eq!(android.os.as_deref(), Some("Android"));
+        assert_eq!(
+            android.platform_type,
+            Some(wa::device_props::PlatformType::ANDROID_PHONE)
+        );
+        assert_eq!(android.version, Some(app_version()));
+    }
+
+    #[test]
+    fn view_once_recursive_unwrap_and_ptv_detection() {
+        let wrap = |inner: wa::Message| {
+            let mut proto = wa::message::FutureProofMessage::default();
+            proto.message = MessageField::some(inner);
+            proto
+        };
+        let mut inner_img = wa::Message::default();
+        inner_img.image_message = MessageField::some({
+            let mut img = wa::message::ImageMessage::default();
+            img.mimetype = Some("image/jpeg".into());
+            img.media_key = Some(vec![7u8; 32]);
+            img.file_enc_sha256 = Some(vec![8u8; 32]);
+            img.direct_path = Some("/v/t62.7118-24/nested".into());
+            img.caption = Some("Nested".into());
+            img
+        });
+        let mut ephemeral = wa::Message::default();
+        ephemeral.ephemeral_message = MessageField::some(wrap(inner_img));
+        let mut outer = wa::Message::default();
+        outer.view_once_message_v2 = MessageField::some(wrap(ephemeral));
+
+        assert!(is_view_once_message(&outer));
+        assert!(unwrap_view_once_base(&outer).image_message.is_set());
+        assert!(has_downloadable_media(unwrap_view_once_base(&outer)));
+        assert_eq!(
+            classify(&outer),
+            Some(Content::PhoneOnly {
+                view_once: true,
+                live_location: false,
+                once: Some(crate::model::OnceMedia::Photo),
+            })
+        );
+        let preserved = classify_with_options(&outer, true).expect("preserved nested photo");
+        assert!(matches!(
+            &preserved,
+            Content::Image {
+                caption: Some(caption),
+                media,
+                ..
+            } if caption == "Nested" && media.view_once
+        ));
+
+        let mut ptv = wa::Message::default();
+        ptv.ptv_message = MessageField::some({
+            let mut v = wa::message::VideoMessage::default();
+            v.mimetype = Some("video/mp4".into());
+            v.view_once = Some(true);
+            v.media_key = Some(vec![3u8; 32]);
+            v.file_enc_sha256 = Some(vec![4u8; 32]);
+            v.direct_path = Some("/v/t62.7161-24/ptv".into());
+            v.seconds = Some(4);
+            v
+        });
+        assert!(is_view_once_message(&ptv));
+        assert_eq!(
+            classify(&ptv),
+            Some(Content::PhoneOnly {
+                view_once: true,
+                live_location: false,
+                once: Some(crate::model::OnceMedia::Video),
+            })
+        );
+        let preserved_ptv = classify_with_options(&ptv, true).expect("preserved ptv");
+        assert!(matches!(
+            &preserved_ptv,
+            Content::Video {
+                media,
+                note: true,
+                seconds: Some(4),
+                ..
+            } if media.view_once
+        ));
+    }
+
+    #[test]
+    fn view_once_preserve_keeps_media_with_keys_and_falls_back_without_keys() {
+        let wrap = |inner: wa::Message| {
+            let mut proto = wa::message::FutureProofMessage::default();
+            proto.message = MessageField::some(inner);
+            proto
+        };
+        let image_with_keys = |view_once, has_keys| {
+            let mut proto = wa::Message::default();
+            proto.image_message = MessageField::some({
+                let mut img = wa::message::ImageMessage::default();
+                img.mimetype = Some("image/jpeg".into());
+                img.view_once = view_once;
+                if has_keys {
+                    img.media_key = Some(vec![1u8; 32]);
+                    img.file_enc_sha256 = Some(vec![2u8; 32]);
+                    img.direct_path = Some("/v/t62.7118-24/img".into());
+                }
+                img
+            });
+            proto
+        };
+        let variants = [
+            {
+                let mut m = wa::Message::default();
+                m.view_once_message = MessageField::some(wrap(image_with_keys(None, true)));
+                m
+            },
+            {
+                let mut m = wa::Message::default();
+                m.view_once_message_v2 =
+                    MessageField::some(wrap(image_with_keys(Some(true), true)));
+                m
+            },
+            {
+                let mut m = wa::Message::default();
+                m.view_once_message_v2_extension =
+                    MessageField::some(wrap(image_with_keys(None, true)));
+                m
+            },
+            image_with_keys(Some(true), true),
+        ];
+        for msg in &variants {
+            let content = classify_with_options(msg, true).expect("preserved photo");
+            assert!(matches!(
+                &content,
+                Content::Image { media, .. } if media.view_once
+            ));
+        }
+
+        // Without media_key / direct_path / file_enc_sha256, fall back cleanly to PhoneOnly.
+        let no_keys = image_with_keys(Some(true), false);
+        assert_eq!(
+            classify_with_options(&no_keys, true),
+            Some(Content::PhoneOnly {
+                view_once: true,
+                live_location: false,
+                once: Some(crate::model::OnceMedia::Photo),
+            })
+        );
+        // `url`-only without `direct_path` or `static_url` is rejected by whatsapp-rust download.
+        let mut url_only = wa::Message::default();
+        url_only.image_message = MessageField::some({
+            let mut img = wa::message::ImageMessage::default();
+            img.mimetype = Some("image/jpeg".into());
+            img.view_once = Some(true);
+            img.media_key = Some(vec![1u8; 32]);
+            img.file_enc_sha256 = Some(vec![2u8; 32]);
+            img.url = Some("https://mmg.whatsapp.net/v/url-only".into());
+            img
+        });
+        assert_eq!(
+            classify_with_options(&url_only, true),
+            Some(Content::PhoneOnly {
+                view_once: true,
+                live_location: false,
+                once: Some(crate::model::OnceMedia::Photo),
+            })
+        );
+        // Missing `file_enc_sha256` with `direct_path` also fails download metadata validation.
+        let mut missing_enc_hash = wa::Message::default();
+        missing_enc_hash.image_message = MessageField::some({
+            let mut img = wa::message::ImageMessage::default();
+            img.mimetype = Some("image/jpeg".into());
+            img.view_once = Some(true);
+            img.media_key = Some(vec![1u8; 32]);
+            img.direct_path = Some("/v/t62.7118-24/no-hash".into());
+            img
+        });
+        assert_eq!(
+            classify_with_options(&missing_enc_hash, true),
+            Some(Content::PhoneOnly {
+                view_once: true,
+                live_location: false,
+                once: Some(crate::model::OnceMedia::Photo),
+            })
+        );
+
+        // Video (with valid direct_path + file_enc_sha256) and voice note with keys are preserved.
+        let mut video = wa::Message::default();
+        video.view_once_message_v2 = MessageField::some(wrap({
+            let mut inner = wa::Message::default();
+            inner.video_message = MessageField::some({
+                let mut v = wa::message::VideoMessage::default();
+                v.mimetype = Some("video/mp4".into());
+                v.view_once = Some(true);
+                v.media_key = Some(vec![2u8; 32]);
+                v.file_enc_sha256 = Some(vec![6u8; 32]);
+                v.direct_path = Some("/v/t62.7161-24/clip".into());
+                v
+            });
+            inner
+        }));
+        assert!(matches!(
+            classify_with_options(&video, true),
+            Some(Content::Video { media, .. }) if media.view_once
+        ));
+
+        let mut voice = wa::Message::default();
+        voice.view_once_message_v2_extension = MessageField::some(wrap({
+            let mut inner = wa::Message::default();
+            inner.audio_message = MessageField::some({
+                let mut a = wa::message::AudioMessage::default();
+                a.mimetype = Some("audio/ogg; codecs=opus".into());
+                a.ptt = Some(true);
+                a.view_once = Some(true);
+                a.media_key = Some(vec![5u8; 32]);
+                a.file_enc_sha256 = Some(vec![7u8; 32]);
+                a.direct_path = Some("/v/t62.7117-24/voice".into());
+                a
+            });
+            inner
+        }));
+        assert!(matches!(
+            classify_with_options(&voice, true),
+            Some(Content::Audio {
+                media,
+                voice_note: true,
+                ..
+            }) if media.view_once
+        ));
+    }
+
+    #[tokio::test]
+    async fn view_once_set_gb_config_retroactively_upgrades_archived_placeholders() {
+        let (mut worker, _events, _commands, _wa) = receipt_tests::worker();
+        let make_info = |id: &str| MessageInfo {
+            id: id.into(),
+            source: MessageSource {
+                chat: "200@s.whatsapp.net".parse().unwrap(),
+                sender: "200@s.whatsapp.net".parse().unwrap(),
+                ..Default::default()
+            },
+            timestamp: whatsapp_rust::wacore::time::from_secs(100).unwrap(),
+            ..Default::default()
+        };
+
+        // Ingest with preserve_view_once = false (default): stored as PhoneOnly, raw preserved.
+        let mut with_keys = wa::Message::default();
+        with_keys.view_once_message_v2 = MessageField::some({
+            let mut wrapper = wa::message::FutureProofMessage::default();
+            wrapper.message = MessageField::some({
+                let mut inner = wa::Message::default();
+                inner.image_message = MessageField::some({
+                    let mut img = wa::message::ImageMessage::default();
+                    img.mimetype = Some("image/jpeg".into());
+                    img.view_once = Some(true);
+                    img.media_key = Some(vec![9u8; 32]);
+                    img.file_enc_sha256 = Some(vec![10u8; 32]);
+                    img.direct_path = Some("/v/t62.7118-24/retro".into());
+                    img.jpeg_thumbnail = Some(vec![0xff, 0xd8, 0xff]);
+                    img
+                });
+                inner
+            });
+            wrapper
+        });
+        worker.ingest(&Arc::new(with_keys), &make_info("vo-with-keys"));
+
+        let mut without_keys = wa::Message::default();
+        without_keys.image_message = MessageField::some({
+            let mut img = wa::message::ImageMessage::default();
+            img.mimetype = Some("image/jpeg".into());
+            img.view_once = Some(true);
+            img
+        });
+        worker.ingest(&Arc::new(without_keys), &make_info("vo-no-keys"));
+
+        assert!(matches!(
+            worker
+                .archive
+                .message("200@s.whatsapp.net", "vo-with-keys")
+                .unwrap()
+                .unwrap()
+                .content,
+            Content::PhoneOnly {
+                view_once: true,
+                once: Some(crate::model::OnceMedia::Photo),
+                ..
+            }
+        ));
+
+        // Flip preserve_view_once on via SetGbConfig.
+        let mut cfg = crate::gb::GbWorkerConfig::default();
+        cfg.preserve_view_once = true;
+        worker.handle_command(Command::SetGbConfig(cfg)).await;
+
+        let upgraded = worker
+            .archive
+            .message("200@s.whatsapp.net", "vo-with-keys")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &upgraded.content,
+            Content::Image { media, .. } if media.view_once
+        ));
+        assert_eq!(upgraded.thumbnail, Some(vec![0xff, 0xd8, 0xff]));
+
+        let untouched = worker
+            .archive
+            .message("200@s.whatsapp.net", "vo-no-keys")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            untouched.content,
+            Content::PhoneOnly {
+                view_once: true,
+                once: Some(crate::model::OnceMedia::Photo),
+                ..
+            }
+        ));
+    }
+
     #[tokio::test]
     async fn outgoing_view_once_photos_preserve_wire_metadata_without_caching_the_photo() {
         let directory = tempfile::tempdir().unwrap();
@@ -21267,12 +21906,15 @@ mod receipt_tests {
     ) {
         worker.apply_history(
             ParsedHistory {
-                chats: vec![parse_conversation({
-                    let mut proto = wa::Conversation::default();
-                    proto.id = chat.into();
-                    proto.messages = messages;
-                    proto
-                })],
+                chats: vec![parse_conversation_with_options(
+                    {
+                        let mut proto = wa::Conversation::default();
+                        proto.id = chat.into();
+                        proto.messages = messages;
+                        proto
+                    },
+                    worker.gb.preserve_view_once,
+                )],
                 push_names: Vec::new(),
                 lids: Vec::new(),
                 stickers: Vec::new(),
@@ -21497,6 +22139,52 @@ mod receipt_tests {
         ));
         let raw = worker.archive.raw(PEER, "protected").unwrap().unwrap();
         assert!(wa::Message::decode_from_slice(&raw).unwrap().is_view_once());
+    }
+
+    #[test]
+    fn view_once_history_sync_preserves_downloadable_media_when_enabled() {
+        let mut message = wa::Message::default();
+        message.view_once_message_v2 = MessageField::some({
+            let mut wrapper = wa::message::FutureProofMessage::default();
+            wrapper.message = MessageField::some({
+                let mut inner = wa::Message::default();
+                inner.image_message = MessageField::some({
+                    let mut img = wa::message::ImageMessage::default();
+                    img.mimetype = Some("image/jpeg".into());
+                    img.caption = Some("From history".into());
+                    img.view_once = Some(true);
+                    img.media_key = Some(vec![4u8; 32]);
+                    img.file_enc_sha256 = Some(vec![5u8; 32]);
+                    img.direct_path = Some("/v/t62.7118-24/history-once".into());
+                    img
+                });
+                inner
+            });
+            wrapper
+        });
+        let (mut worker, _events, _inbox, _wa) = worker();
+        worker.gb.preserve_view_once = true;
+        file_history_entries(
+            &mut worker,
+            vec![history_entry(
+                PEER,
+                "hist-once",
+                false,
+                None,
+                message,
+                Vec::new(),
+                None,
+            )],
+        );
+        let stored = worker.archive.message(PEER, "hist-once").unwrap().unwrap();
+        assert!(matches!(
+            &stored.content,
+            Content::Image {
+                caption: Some(caption),
+                media,
+                ..
+            } if caption == "From history" && media.view_once
+        ));
     }
 
     #[test]
@@ -22235,6 +22923,7 @@ mod receipt_tests {
                 motion: None,
                 caption: None,
                 media: Media {
+                    view_once: false,
                     album: None,
                     mime: "image/jpeg".into(),
                     size: 1,
@@ -23010,6 +23699,7 @@ mod receipt_tests {
             picture.content = Content::Image {
                 motion: None,
                 media: Media {
+                    view_once: false,
                     mime: "image/jpeg".into(),
                     size: 4,
                     width: None,
@@ -23071,6 +23761,7 @@ mod receipt_tests {
         picture.content = Content::Image {
             motion: None,
             media: Media {
+                view_once: false,
                 mime: "image/jpeg".into(),
                 size: 10,
                 width: None,
@@ -26774,6 +27465,7 @@ mod chat_removal_tests {
             motion: None,
             caption: None,
             media: crate::model::Media {
+                view_once: false,
                 album: None,
                 mime: "image/jpeg".into(),
                 size: 1,
@@ -27253,6 +27945,7 @@ mod saved_download_tests {
         let mut message = receipt_tests::own_message("saved-file", 100);
         message.edited = true;
         let media = Media {
+            view_once: false,
             mime: "application/octet-stream".into(),
             size: 7,
             width: None,

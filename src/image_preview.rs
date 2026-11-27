@@ -391,6 +391,7 @@ mod tests {
     /// One album item, only ever matched by its id here.
     fn item(id: &str) -> crate::model::MediaItem {
         crate::model::MediaItem {
+            view_once: false,
             card: None,
             id: id.into(),
             timestamp: 0,

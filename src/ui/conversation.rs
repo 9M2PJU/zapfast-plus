@@ -2741,7 +2741,11 @@ struct View<'a> {
     gb_translator_enabled: bool,
     gb_cycle_all_speeds: bool,
     gb_blur_messages: bool,
+    gb_preserve_view_once: bool,
+    gb_view_once_reveal_on_click: bool,
+    gb_view_once_android_pairing: bool,
     gb_revoked_preserved: Option<&'a HashSet<(ChatId, String)>>,
+    gb_revealed_view_once: Option<&'a HashSet<(ChatId, String)>>,
     gb_translations: Option<&'a HashMap<(ChatId, String), crate::gb::TranslationState>>,
 }
 
@@ -2757,7 +2761,7 @@ fn album_id(message: &Message) -> Option<&str> {
         Content::Image { media, .. }
         | Content::Video {
             media, note: false, ..
-        } => media.album.as_deref(),
+        } if !media.view_once => media.album.as_deref(),
         _ => None,
     }
 }
@@ -2771,7 +2775,7 @@ const LOOSE_ALBUM_MIN: usize = 4;
 fn loose_picture(message: &Message) -> bool {
     matches!(
         &message.content,
-        Content::Image { caption: None, media, .. } if media.album.is_none()
+        Content::Image { caption: None, media, .. } if media.album.is_none() && !media.view_once
     ) && message.quoted.is_none()
 }
 
@@ -3213,7 +3217,11 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         gb_translator_enabled: app.settings.gb.translator_enabled,
         gb_cycle_all_speeds: app.settings.gb.cycle_all_voice_speeds,
         gb_blur_messages: app.settings.gb.privacy_blur_mode && app.settings.gb.privacy_blur_messages,
+        gb_preserve_view_once: app.settings.gb.preserve_view_once,
+        gb_view_once_reveal_on_click: app.settings.gb.view_once_reveal_on_click,
+        gb_view_once_android_pairing: app.settings.gb.view_once_android_pairing,
         gb_revoked_preserved: Some(&app.gb.revoked_preserved),
+        gb_revealed_view_once: Some(&app.gb.revealed_view_once),
         gb_translations: Some(&app.gb.translations),
     };
     let mut actions = Vec::new();
@@ -6196,7 +6204,10 @@ fn settled_width(ui: &egui::Ui, view: &View<'_>, message: &Message, cap: f32) ->
     {
         return Some(CARD_WIDTH.min(cap));
     }
+    let masked_view_once =
+        message.content.is_view_once_media() && !is_view_once_revealed(view, message);
     let card = message.quoted.is_some()
+        || masked_view_once
         || match &message.content {
             Content::Text { preview, .. } => preview.is_some(),
             Content::Document { .. } | Content::Audio { .. } | Content::Poll { .. } => true,
@@ -6644,7 +6655,10 @@ fn footer_width(ui: &egui::Ui, message: &Message, starred: bool, pinned: bool) -
 /// Whether the message's time and ticks sit over its picture rather than
 /// on a line of their own: a picture without a caption, as in WhatsApp.
 fn time_over_picture(message: &Message) -> bool {
-    matches!(message.content, Content::Image { caption: None, .. })
+    matches!(
+        &message.content,
+        Content::Image { caption: None, media, .. } if !media.view_once
+    )
 }
 
 /// The ticks a message in this view shows (see [`display_delivery`]).
@@ -7271,7 +7285,11 @@ pub(crate) fn list_menu(
         gb_translator_enabled: app.settings.gb.translator_enabled,
         gb_cycle_all_speeds: app.settings.gb.cycle_all_voice_speeds,
         gb_blur_messages: false,
+        gb_preserve_view_once: app.settings.gb.preserve_view_once,
+        gb_view_once_reveal_on_click: app.settings.gb.view_once_reveal_on_click,
+        gb_view_once_android_pairing: app.settings.gb.view_once_android_pairing,
         gb_revoked_preserved: Some(&app.gb.revoked_preserved),
+        gb_revealed_view_once: Some(&app.gb.revealed_view_once),
         gb_translations: Some(&app.gb.translations),
     };
     context_menu(ui, &view, message, MenuOrigin::List, actions);
@@ -8399,6 +8417,23 @@ fn content(
             media,
             motion,
         } => {
+            if media.view_once && !is_view_once_revealed(view, message) {
+                let detail = crate::util::bytes(media.size);
+                view_once_masked_card(
+                    ui,
+                    view,
+                    message,
+                    media,
+                    "Foto de visualização única",
+                    &detail,
+                    width,
+                    actions,
+                );
+                return None;
+            }
+            if media.view_once {
+                view_once_badge_bar(ui, view, message, media, actions);
+            }
             let drawn = picture(ui, view, message, media, width, None, actions);
             if let Some(motion) = motion {
                 motion_clip(ui, view, message, motion, drawn, actions);
@@ -8407,6 +8442,9 @@ fn content(
                 data.insert_temp(bubble_id(&view.chat.id, &message.id).with("picture"), drawn);
             });
             let Some(caption) = caption else {
+                if media.view_once {
+                    return None;
+                }
                 // The time and ticks go over the picture's corner.
                 return Some(drawn);
             };
@@ -8441,6 +8479,27 @@ fn content(
             gif,
             note,
         } => {
+            if media.view_once && !is_view_once_revealed(view, message) {
+                let mut parts = Vec::new();
+                if let Some(seconds) = seconds {
+                    parts.push(crate::util::duration(*seconds));
+                }
+                parts.push(crate::util::bytes(media.size));
+                view_once_masked_card(
+                    ui,
+                    view,
+                    message,
+                    media,
+                    "Vídeo de visualização única",
+                    &parts.join(" · "),
+                    width,
+                    actions,
+                );
+                return None;
+            }
+            if media.view_once {
+                view_once_badge_bar(ui, view, message, media, actions);
+            }
             let drawn = if *note {
                 video_note(ui, view, message, media, *seconds, actions)
             } else {
@@ -8469,9 +8528,32 @@ fn content(
             seconds,
             waveform,
             ..
-        } => voice_player(
-            ui, view, message, media, *seconds, waveform, width, reserve, actions,
-        ),
+        } => {
+            if media.view_once && !is_view_once_revealed(view, message) {
+                let mut parts = Vec::new();
+                if let Some(seconds) = seconds {
+                    parts.push(crate::util::duration(*seconds));
+                }
+                parts.push(crate::util::bytes(media.size));
+                view_once_masked_card(
+                    ui,
+                    view,
+                    message,
+                    media,
+                    "Áudio de visualização única",
+                    &parts.join(" · "),
+                    width,
+                    actions,
+                );
+                return None;
+            }
+            if media.view_once {
+                view_once_badge_bar(ui, view, message, media, actions);
+            }
+            voice_player(
+                ui, view, message, media, *seconds, waveform, width, reserve, actions,
+            )
+        }
         Content::Document {
             media,
             file_name,
@@ -8844,7 +8926,21 @@ fn content(
                     theme::icon(ui, Icon::Smartphone, 14.0, palette.dim);
                 },
                 |ui| {
-                    theme::text(ui, text, theme::regular(13.5), palette.secondary);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        theme::text(ui, text, theme::regular(13.5), palette.secondary);
+                        if *view_once
+                            && view.gb_preserve_view_once
+                            && !view.gb_view_once_android_pairing
+                        {
+                            theme::text(
+                                ui,
+                                "Para receber mídias de visualização única no PC, ative o modo Android em Configurações > GB e refaça o pareamento.",
+                                theme::regular(11.5),
+                                palette.dim,
+                            );
+                        }
+                    });
                 },
             );
             None
@@ -11452,6 +11548,141 @@ fn attachment(
     }
 }
 
+/// Whether a preserved view-once media bubble is currently revealed.
+fn is_view_once_revealed(view: &View<'_>, message: &Message) -> bool {
+    !view.gb_view_once_reveal_on_click
+        || view
+            .gb_revealed_view_once
+            .is_some_and(|set| set.contains(&(view.chat.id.clone(), message.id.clone())))
+}
+
+/// Compact pill header drawn on preserved view-once media bubbles, with Save
+/// and Hide actions when applicable.
+fn view_once_badge_bar(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    message: &Message,
+    media: &Media,
+    actions: &mut Vec<Action>,
+) {
+    let palette = view.palette;
+    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        Frame::new()
+            .fill(palette.accent.gamma_multiply(0.16))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(7, 2))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                theme::icon(ui, Icon::ViewOnce, 12.0, palette.accent);
+                theme::text(
+                    ui,
+                    "Visualização única",
+                    theme::medium(11.0),
+                    palette.accent,
+                );
+            });
+        if let Some(path) = &media.path
+            && theme::soft_button(ui, &palette, Some(Icon::Download), "Salvar", false).clicked()
+        {
+            actions.push(Action::SaveAttachmentAs {
+                path: path.clone(),
+                name: attachment_name(&message.content, path),
+            });
+        }
+        if view.gb_view_once_reveal_on_click
+            && theme::soft_button(ui, &palette, Some(Icon::EyeOff), "Ocultar", false).clicked()
+        {
+            actions.push(Action::GbHideViewOnce {
+                chat: view.chat.id.clone(),
+                message: message.id.clone(),
+            });
+        }
+    });
+    ui.add_space(4.0);
+}
+
+/// Clickable masked card for a preserved view-once photo, video, or audio
+/// message when `view_once_reveal_on_click` is enabled.
+#[allow(clippy::too_many_arguments)]
+fn view_once_masked_card(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    message: &Message,
+    media: &Media,
+    title: &str,
+    detail: &str,
+    width: f32,
+    actions: &mut Vec<Action>,
+) {
+    let palette = view.palette;
+    let subtitle = match (&media.path, &media.state) {
+        (_, MediaState::Downloading) => "Baixando e descriptografando…".to_owned(),
+        (None, MediaState::Failed(_)) => "Falha ao baixar · Clique para tentar novamente".to_owned(),
+        _ if detail.is_empty() => "Clique para revelar".to_owned(),
+        _ => format!("Clique para revelar · {detail}"),
+    };
+    let response = Frame::new()
+        .fill(palette.window.gamma_multiply(0.35))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            let card = (width - 20.0).max(0.0);
+            ui.set_width(card);
+            ui.allocate_ui_with_layout(
+                vec2(card, 52.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    let (disc, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                    ui.painter().circle_filled(
+                        disc.center(),
+                        18.0,
+                        palette.accent.gamma_multiply(0.25),
+                    );
+                    if matches!(media.state, MediaState::Downloading) {
+                        theme::paint_progress(
+                            ui,
+                            disc,
+                            18.0,
+                            download_fraction(view, message),
+                            palette.accent,
+                        );
+                    } else {
+                        theme::paint_icon(ui, Icon::ViewOnce, disc, 18.0, palette.accent);
+                    }
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.set_width((card - 70.0).max(0.0));
+                        widgets::rich_text(ui, title, theme::medium(13.5), palette.text);
+                        theme::text(ui, &subtitle, theme::regular(11.5), palette.secondary);
+                    });
+                    let trailing = match (&media.path, &media.state) {
+                        (None, MediaState::Downloading) => None,
+                        (Some(_), _) => Some(Icon::Eye),
+                        (None, _) => Some(Icon::Download),
+                    };
+                    if let Some(icon) = trailing {
+                        theme::icon(ui, icon, 18.0, palette.accent);
+                    }
+                },
+            );
+        })
+        .response;
+    let click = ui
+        .interact(
+            response.rect,
+            ui.id().with(("view-once-reveal", &message.id)),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if click.clicked() {
+        actions.push(Action::GbRevealViewOnce {
+            chat: view.chat.id.clone(),
+            message: message.id.clone(),
+        });
+    }
+}
+
 /// The space above a conversation's messages that keeps a short one at the
 /// bottom of the view: what `natural`, the height the messages took last
 /// frame, leaves of the viewport. Unmeasured, there is none.
@@ -12358,6 +12589,7 @@ mod tests {
     /// Builds synthetic attachment metadata for media-state and album regression tests.
     fn media(w: Option<u32>, h: Option<u32>) -> Media {
         Media {
+            view_once: false,
             mime: "image/jpeg".into(),
             size: 1,
             width: w,
@@ -13068,7 +13300,11 @@ mod tests {
             gb_translator_enabled: false,
             gb_cycle_all_speeds: false,
             gb_blur_messages: false,
+            gb_preserve_view_once: false,
+            gb_view_once_reveal_on_click: false,
+            gb_view_once_android_pairing: false,
             gb_revoked_preserved: None,
+            gb_revealed_view_once: None,
             gb_translations: None,
         };
         check(&view);
@@ -13412,6 +13648,7 @@ mod reaction_tests {
             content: Content::Image {
                 caption: None,
                 media: crate::model::Media {
+                    view_once: false,
                     album: None,
                     mime: "image/jpeg".into(),
                     size: 1,
@@ -13500,6 +13737,7 @@ mod reaction_tests {
             content: Content::Image {
                 caption: caption.map(Into::into),
                 media: crate::model::Media {
+                    view_once: false,
                     album: None,
                     mime: "image/jpeg".into(),
                     size: 1,
@@ -13646,6 +13884,7 @@ mod reaction_tests {
         own.status = Delivery::Delivered;
         let path = Some(file.to_path_buf());
         let media = |mime: &str, path: Option<PathBuf>, state| Media {
+            view_once: false,
             mime: mime.into(),
             size: 1,
             width: None,

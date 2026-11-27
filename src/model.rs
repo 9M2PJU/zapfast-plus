@@ -1160,6 +1160,8 @@ pub struct MediaItem {
     pub card: Option<usize>,
     pub timestamp: i64,
     pub video: bool,
+    /// Whether this photo or video arrived as a preserved view-once message.
+    pub view_once: bool,
     /// `None` until the attachment is downloaded.
     pub path: Option<std::path::PathBuf>,
     /// The stored thumbnail, drawn instead of decoding the file.
@@ -1183,11 +1185,12 @@ impl MediaItem {
         thumbnail: Option<&[u8]>,
         exists: impl Fn(&Path) -> bool,
     ) -> Vec<MediaItem> {
-        let item = |card, video, path, thumbnail: Option<&[u8]>| MediaItem {
+        let item = |card, video, view_once, path, thumbnail: Option<&[u8]>| MediaItem {
             id: id.to_owned(),
             card,
             timestamp,
             video,
+            view_once,
             path,
             thumbnail: thumbnail.map(<[u8]>::to_vec),
         };
@@ -1202,7 +1205,13 @@ impl MediaItem {
             {
                 return Vec::new();
             }
-            return vec![item(None, kind == GalleryKind::Video, path, thumbnail)];
+            return vec![item(
+                None,
+                kind == GalleryKind::Video,
+                content.is_view_once_media(),
+                path,
+                thumbnail,
+            )];
         }
         let Content::Interactive {
             card: Some(card), ..
@@ -1227,7 +1236,7 @@ impl MediaItem {
                     .thumbnail
                     .as_deref()
                     .or(thumbnail.filter(|_| index.is_none()));
-                Some(item(index, false, Some(path), preview))
+                Some(item(index, false, false, Some(path), preview))
             })
             .collect()
     }
@@ -1315,10 +1324,28 @@ impl Content {
         };
         match self {
             Self::Text { text, .. } | Self::Interactive { text, .. } => text.clone(),
-            Self::Image { caption, .. } => captioned("Photo", caption),
+            Self::Image { caption, media, .. } => captioned(
+                if media.view_once {
+                    "View once photo"
+                } else {
+                    "Photo"
+                },
+                caption,
+            ),
             Self::Video {
-                caption, gif, note, ..
-            } => captioned(video_label(*gif, *note), caption),
+                caption,
+                media,
+                gif,
+                note,
+                ..
+            } => captioned(
+                if media.view_once {
+                    "View once video"
+                } else {
+                    video_label(*gif, *note)
+                },
+                caption,
+            ),
             _ => self.summary(),
         }
     }
@@ -1400,19 +1427,39 @@ impl Content {
             Self::Text { text, .. } | Self::Interactive { text, .. } => {
                 text.lines().next().unwrap_or_default().to_owned()
             }
-            Self::Image { caption, .. } => with_caption("Photo", caption),
+            Self::Image { caption, media, .. } => with_caption(
+                if media.view_once {
+                    "View once photo"
+                } else {
+                    "Photo"
+                },
+                caption,
+            ),
             Self::Video {
-                caption, gif, note, ..
-            } => with_caption(video_label(*gif, *note), caption),
+                caption,
+                media,
+                gif,
+                note,
+                ..
+            } => with_caption(
+                if media.view_once {
+                    "View once video"
+                } else {
+                    video_label(*gif, *note)
+                },
+                caption,
+            ),
             Self::Audio {
+                media,
                 voice_note,
                 seconds,
                 ..
             } => {
-                let label = if *voice_note {
-                    "Voice message"
-                } else {
-                    "Audio"
+                let label = match (media.view_once, *voice_note) {
+                    (true, true) => "View once voice message",
+                    (true, false) => "View once audio",
+                    (false, true) => "Voice message",
+                    (false, false) => "Audio",
                 };
                 match seconds {
                     Some(seconds) => format!("{label} ({})", crate::util::duration(*seconds)),
@@ -1488,6 +1535,11 @@ impl Content {
         matches!(self, Self::Unsupported { .. } | Self::PhoneOnly { .. })
     }
 
+    /// Whether this message holds preserved media sent with WhatsApp's view-once flag.
+    pub fn is_view_once_media(&self) -> bool {
+        self.media().is_some_and(|media| media.view_once)
+    }
+
     pub fn media(&self) -> Option<&Media> {
         match self {
             Self::Image { media, .. }
@@ -1550,6 +1602,7 @@ impl Content {
     pub fn keep_local_paths(&mut self, old: &Content) {
         if let (Some(new), Some(old)) = (self.media_mut(), old.media()) {
             new.path = old.path.clone();
+            new.view_once |= old.view_once;
         }
         if let (
             Self::Image { motion: new, .. },
@@ -1581,10 +1634,11 @@ impl Content {
     /// downloaded where this copy has none: the attachment, a motion photo's
     /// clip, and each carousel card's image. A file this copy has stays.
     pub fn fill_local_paths(&mut self, other: &Content) {
-        if let (Some(new), Some(old)) = (self.media_mut(), other.media())
-            && new.path.is_none()
-        {
-            new.path = old.path.clone();
+        if let (Some(new), Some(old)) = (self.media_mut(), other.media()) {
+            if new.path.is_none() {
+                new.path = old.path.clone();
+            }
+            new.view_once |= old.view_once;
         }
         if let (
             Self::Image { motion: new, .. },
@@ -1825,6 +1879,9 @@ pub struct Media {
     /// Decrypted downloaded file.
     #[serde(default)]
     pub path: Option<PathBuf>,
+    /// Media arrived as WhatsApp view-once and is preserved locally.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub view_once: bool,
     /// Non-persisted download state.
     #[serde(skip)]
     pub state: MediaState,
@@ -3540,6 +3597,16 @@ pub enum Action {
         text: String,
         delay_secs: i64,
     },
+    /// Reveals a preserved view-once media bubble for this session (downloading if needed).
+    GbRevealViewOnce {
+        chat: ChatId,
+        message: String,
+    },
+    /// Hides a previously revealed view-once media bubble back behind its mask.
+    GbHideViewOnce {
+        chat: ChatId,
+        message: String,
+    },
 }
 
 #[cfg(test)]
@@ -3584,6 +3651,7 @@ mod storage_tests {
             height: None,
             album: None,
             path: Some(path.into()),
+            view_once: false,
             state: super::MediaState::Idle,
         };
         let mut cached = super::Content::Image {
@@ -4037,6 +4105,7 @@ mod tests {
             height: None,
             album: None,
             path: path.map(PathBuf::from),
+            view_once: false,
             state: MediaState::Idle,
         };
         let content = |main: Option<&str>, cards: [Option<&str>; 2]| Content::Interactive {
@@ -4091,6 +4160,7 @@ mod tests {
             height: None,
             album: None,
             path: None,
+            view_once: false,
             state: MediaState::Idle,
         }
     }
@@ -4577,5 +4647,87 @@ mod tests {
         assert_eq!(listed.links.len(), MEDIA_LIST_LIMIT, "cut to what is shown");
         assert!(listed.links_truncated, "600 addresses do not fit");
         assert!(!listed.media_truncated && !listed.docs_truncated);
+    }
+
+    #[test]
+    fn view_once_media_json_compat_summaries_and_path_retention() {
+        // Legacy archive JSON without `"view_once"` deserializes cleanly as `false`.
+        let legacy_json = r#"{"kind":"image","caption":null,"media":{"mime":"image/jpeg","size":42,"width":10,"height":20,"path":null}}"#;
+        let legacy: Content = serde_json::from_str(legacy_json).unwrap();
+        assert!(!legacy.is_view_once_media());
+        let reencoded = serde_json::to_string(&legacy).unwrap();
+        assert!(
+            !reencoded.contains("view_once"),
+            "non-view-once media must omit view_once in JSON"
+        );
+
+        let mut vo_media = media();
+        vo_media.view_once = true;
+        vo_media.path = Some(PathBuf::from("/cache/once.jpg"));
+        let vo_photo = Content::Image {
+            caption: Some("Secret".into()),
+            media: vo_media.clone(),
+            motion: None,
+        };
+        assert!(vo_photo.is_view_once_media());
+        assert_eq!(vo_photo.summary(), "View once photo: Secret");
+        assert_eq!(vo_photo.full_summary(), "View once photo: Secret");
+
+        let roundtrip: Content =
+            serde_json::from_str(&serde_json::to_string(&vo_photo).unwrap()).unwrap();
+        assert_eq!(roundtrip, vo_photo);
+        assert!(roundtrip.is_view_once_media());
+
+        // `keep_local_paths` and `fill_local_paths` retain both local path and view_once flag.
+        let mut edited = Content::Image {
+            caption: Some("Updated".into()),
+            media: media(),
+            motion: None,
+        };
+        edited.keep_local_paths(&vo_photo);
+        assert!(edited.is_view_once_media());
+        assert_eq!(
+            edited.media().unwrap().path.as_deref(),
+            Some(std::path::Path::new("/cache/once.jpg"))
+        );
+
+        let mut merged = Content::Image {
+            caption: None,
+            media: media(),
+            motion: None,
+        };
+        merged.fill_local_paths(&vo_photo);
+        assert!(merged.is_view_once_media());
+        assert_eq!(
+            merged.media().unwrap().path.as_deref(),
+            Some(std::path::Path::new("/cache/once.jpg"))
+        );
+
+        let vo_video = Content::Video {
+            caption: None,
+            media: vo_media.clone(),
+            seconds: Some(5),
+            gif: false,
+            note: false,
+        };
+        assert_eq!(vo_video.summary(), "View once video");
+        let vo_voice = Content::Audio {
+            media: vo_media.clone(),
+            seconds: Some(12),
+            voice_note: true,
+            waveform: Vec::new(),
+        };
+        assert_eq!(vo_voice.summary(), "View once voice message (0:12)");
+        let vo_audio = Content::Audio {
+            media: vo_media,
+            seconds: None,
+            voice_note: false,
+            waveform: Vec::new(),
+        };
+        assert_eq!(vo_audio.summary(), "View once audio");
+
+        let items = MediaItem::of_content("m1", 100, &vo_photo, None, |_| true);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].view_once);
     }
 }

@@ -8998,6 +8998,59 @@ impl App {
                     ));
                 }
             }
+            Action::GbRevealViewOnce { chat, message } => {
+                self.gb
+                    .revealed_view_once
+                    .insert((chat.clone(), message.clone()));
+                let needs_download = self
+                    .conversations
+                    .get(&chat)
+                    .and_then(|conversation| conversation.message(&message))
+                    .and_then(|row| row.content.media())
+                    .is_some_and(|media| {
+                        media.path.is_none() && !matches!(media.state, MediaState::Downloading)
+                    });
+                if needs_download {
+                    if let Some(media) = self
+                        .conversations
+                        .get_mut(&chat)
+                        .and_then(|conversation| conversation.message_mut(&message))
+                        .and_then(|row| row.content.media_at_mut(None))
+                    {
+                        media.state = MediaState::Downloading;
+                    }
+                    self.viewer_media_state
+                        .insert(message.clone(), MediaState::Downloading);
+                    self.backend.send(Command::Download {
+                        manual: true,
+                        card: None,
+                        chat,
+                        message,
+                    });
+                }
+            }
+            Action::GbHideViewOnce { chat, message } => {
+                self.gb
+                    .revealed_view_once
+                    .remove(&(chat.clone(), message.clone()));
+                if self.player.current() == Some(message.as_str()) {
+                    self.player.stop();
+                    self.voice_chat = None;
+                    self.voice_clip_chat = None;
+                    self.voice_wanted = None;
+                }
+                if self.video.message() == Some(message.as_str()) {
+                    self.video.stop();
+                    self.video_chat = None;
+                }
+                if self
+                    .image_preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.chat() == chat && preview.message() == message)
+                {
+                    self.actions.push(Action::CloseImagePreview);
+                }
+            }
             Action::PlayVoice { message, path } => self.play_voice(message, path),
             Action::PlayVideo { message, path } => self.play_video(message, path),
             Action::PlayVideoWhenDownloaded(message) => {
@@ -11469,12 +11522,15 @@ impl App {
             return;
         }
         let sender = row.sender.clone();
+        let suppress_view_once =
+            self.settings.gb.preserve_view_once && row.content.is_view_once_media();
         self.played_told.insert(message.clone());
         self.backend.send(Command::MarkPlayed {
             chat,
             message,
             sender,
             receipts: self.account().settings.send_read_receipts
+                && !suppress_view_once
                 && !self.settings.gb.ghost_mode
                 && !self.settings.gb.hide_second_tick,
         });
@@ -17622,6 +17678,7 @@ mod tests {
         app.chats.push(Chat::new(chat.clone(), "Ada".into()));
         app.viewer_media = (0..count)
             .map(|index| crate::model::MediaItem {
+                view_once: false,
                 card: None,
                 id: format!("m{index}"),
                 timestamp: index as i64,
@@ -18134,6 +18191,7 @@ mod tests {
 
         let chat = "1@s.whatsapp.net";
         let item = |id: &str| crate::model::MediaItem {
+            view_once: false,
             card: None,
             id: id.into(),
             timestamp: 0,
@@ -18278,6 +18336,7 @@ mod tests {
             std::fs::write(path, b"fixture").unwrap();
         }
         let media = |path: Option<PathBuf>| Media {
+            view_once: false,
             album: None,
             mime: "image/png".into(),
             size: 7,
@@ -18460,6 +18519,7 @@ mod tests {
                         motion: None,
                         caption: None,
                         media: Media {
+                            view_once: false,
                             album: None,
                             mime: "image/png".into(),
                             size: 7,
@@ -18862,6 +18922,7 @@ mod tests {
             motion: None,
             caption: None,
             media: crate::model::Media {
+                view_once: false,
                 mime: "image/jpeg".into(),
                 size: 4,
                 width: None,
@@ -21043,6 +21104,7 @@ mod tests {
         let mut row = message(chat, id, timestamp);
         row.content = Content::Audio {
             media: Media {
+                view_once: false,
                 mime: "audio/ogg".into(),
                 size: 1,
                 width: None,
@@ -21272,6 +21334,7 @@ mod tests {
             caption: None,
             motion: None,
             media: Media {
+                view_once: false,
                 mime: "image/jpeg".into(),
                 size: 1,
                 width: None,
@@ -21375,6 +21438,7 @@ mod tests {
                 motion: None,
                 caption: None,
                 media: Media {
+                    view_once: false,
                     mime: "image/jpeg".into(),
                     size: 100,
                     width: None,
@@ -21432,6 +21496,7 @@ mod tests {
         clip.content = Content::Video {
             caption: None,
             media: Media {
+                view_once: false,
                 mime: "video/mp4".into(),
                 size: 100,
                 width: None,
@@ -21511,6 +21576,7 @@ mod tests {
             "/tests/fixtures/video/sample.mp4"
         ));
         let media = Media {
+            view_once: false,
             album: None,
             mime: "video/mp4".into(),
             size: 1,
@@ -21597,6 +21663,7 @@ mod tests {
         ));
         let photo = PathBuf::from("/fixture/photo.jpg");
         let media = Media {
+            view_once: false,
             album: None,
             mime: "image/jpeg".into(),
             size: 1,
@@ -21659,6 +21726,7 @@ mod tests {
             motion: None,
             caption: None,
             media: Media {
+                view_once: false,
                 mime: "image/jpeg".into(),
                 size: 100,
                 width: None,
@@ -21741,6 +21809,116 @@ mod tests {
         assert!(matches!(commands.try_recv(), Ok(Command::Download { .. })));
     }
 
+    #[test]
+    fn gb_reveal_and_hide_view_once_controls_state_download_and_played_receipts() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let chat = "fixture@s.whatsapp.net";
+        app.open_chat = Some(chat.into());
+        app.settings.gb.preserve_view_once = true;
+
+        let mut photo = message(chat, "vo-photo", 1);
+        photo.content = Content::Image {
+            motion: None,
+            caption: None,
+            media: Media {
+                view_once: true,
+                mime: "image/jpeg".into(),
+                size: 100,
+                width: None,
+                height: None,
+                album: None,
+                path: None,
+                state: MediaState::Idle,
+            },
+        };
+        let mut voice = message(chat, "vo-voice", 2);
+        voice.from_me = false;
+        voice.content = Content::Audio {
+            media: Media {
+                view_once: true,
+                mime: "audio/ogg".into(),
+                size: 50,
+                width: None,
+                height: None,
+                album: None,
+                path: Some(PathBuf::from("/fixture/vo.ogg")),
+                state: MediaState::Idle,
+            },
+            seconds: Some(3),
+            voice_note: true,
+            waveform: Vec::new(),
+        };
+        app.conversations
+            .entry(chat.into())
+            .or_default()
+            .merge(vec![photo, voice], false);
+
+        let ctx = egui::Context::default();
+        app.apply(
+            Action::GbRevealViewOnce {
+                chat: chat.into(),
+                message: "vo-photo".into(),
+            },
+            &ctx,
+        );
+        assert!(
+            app.gb
+                .revealed_view_once
+                .contains(&(chat.into(), "vo-photo".into()))
+        );
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Download {
+                manual: true,
+                card: None,
+                ref message,
+                ..
+            }) if message == "vo-photo"
+        ));
+        assert!(commands.try_recv().is_err());
+
+        // Already downloaded voice note reveals without starting a download.
+        app.apply(
+            Action::GbRevealViewOnce {
+                chat: chat.into(),
+                message: "vo-voice".into(),
+            },
+            &ctx,
+        );
+        assert!(
+            app.gb
+                .revealed_view_once
+                .contains(&(chat.into(), "vo-voice".into()))
+        );
+        assert!(commands.try_recv().is_err());
+
+        // Playing preserved view-once voice suppresses played receipt.
+        app.tell_played("vo-voice".into());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::MarkPlayed {
+                ref message,
+                receipts: false,
+                ..
+            }) if message == "vo-voice"
+        ));
+
+        app.apply(
+            Action::GbHideViewOnce {
+                chat: chat.into(),
+                message: "vo-photo".into(),
+            },
+            &ctx,
+        );
+        assert!(
+            !app.gb
+                .revealed_view_once
+                .contains(&(chat.into(), "vo-photo".into()))
+        );
+    }
+
     /// Checks that carousel download results update only the requested card.
     #[test]
     fn carousel_downloads_track_each_card_separately() {
@@ -21750,6 +21928,7 @@ mod tests {
         let chat = "fixture@s.whatsapp.net";
         let card = || crate::model::InteractiveCard {
             image: Some(Media {
+                view_once: false,
                 mime: "image/jpeg".into(),
                 size: 100,
                 width: None,
@@ -23960,6 +24139,7 @@ mod tests {
             motion: None,
             caption: None,
             media: Media {
+                view_once: false,
                 mime: "image/jpeg".into(),
                 size: crate::model::ATTACHMENT_DOWNLOAD_LIMIT + 1,
                 width: None,
@@ -24897,6 +25077,7 @@ mod tests {
                 motion: None,
                 caption: None,
                 media: Media {
+                    view_once: false,
                     album: None,
                     mime: "image/jpeg".into(),
                     size: 1,
@@ -25231,6 +25412,7 @@ mod tests {
                 motion: None,
                 caption: None,
                 media: Media {
+                    view_once: false,
                     album: None,
                     mime: "image/jpeg".into(),
                     size: 1,
@@ -26970,6 +27152,7 @@ mod name_tests {
                 motion: None,
                 caption: Some("@987654321012345 looks sharp".into()),
                 media: Media {
+                    view_once: false,
                     mime: "image/jpeg".into(),
                     size: 100,
                     width: None,

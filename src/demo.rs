@@ -227,6 +227,7 @@ const SAMPLES: &[Sample] = &[
 /// Builds synthetic attachment metadata for media-state and album regression tests.
 fn media(mime: &str, size: u64, width: Option<u32>, height: Option<u32>) -> Media {
     Media {
+        view_once: false,
         mime: mime.to_owned(),
         size,
         width,
@@ -6549,6 +6550,7 @@ mod tests {
                 motion: None,
                 caption: (index == 0).then(|| "Album fixture caption".to_owned()),
                 media: crate::model::Media {
+                    view_once: false,
                     mime: "image/jpeg".into(),
                     size: 1,
                     width: Some(640),
@@ -6915,6 +6917,7 @@ mod tests {
                 motion: None,
                 caption: None,
                 media: crate::model::Media {
+                    view_once: false,
                     mime: "image/jpeg".into(),
                     size: 1,
                     width: Some(640),
@@ -9022,6 +9025,7 @@ mod tests {
                 motion: None,
                 caption: None,
                 media: crate::model::Media {
+                    view_once: false,
                     mime: "image/jpeg".into(),
                     size: 1,
                     width: Some(640),

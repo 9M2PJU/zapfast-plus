@@ -1545,6 +1545,12 @@ impl Archive {
                     .as_ref()
                     .is_none_or(|content| !replaceable(content))
             })
+        } else if matches!(kept, Content::PhoneOnly { view_once: true, .. }) {
+            copies.iter().find(|copy| {
+                copy.content
+                    .as_ref()
+                    .is_some_and(Content::is_view_once_media)
+            })
         } else {
             None
         };
@@ -2045,6 +2051,20 @@ impl Archive {
         let mut statement = self.connection.prepare(
             "SELECT chat, id, raw FROM messages WHERE raw IS NOT NULL AND json_valid(content)
              AND json_extract(content, '$.kind') IN ('image', 'video', 'audio')",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect()
+    }
+
+    /// View-once placeholders that still hold their raw protobuf, eligible to be
+    /// upgraded into preserved view-once media when preservation is enabled.
+    /// Excludes outgoing view-once photos (`from_me = 1`) which `file_outbound`
+    /// deliberately archives without local bytes.
+    pub fn view_once_placeholders_with_raw(&self) -> Result<Vec<(String, String, Vec<u8>)>> {
+        let mut statement = self.connection.prepare(
+            "SELECT chat, id, raw FROM messages WHERE raw IS NOT NULL AND from_me = 0 AND json_valid(content)
+             AND json_extract(content, '$.kind') = 'phoneonly'
+             AND json_extract(content, '$.view_once') = 1",
         )?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         rows.collect()
@@ -3914,6 +3934,7 @@ pub(crate) mod tests {
             .ensure_chat("1@s.whatsapp.net", "Ada")
             .expect("chat");
         let media = || crate::model::Media {
+            view_once: false,
             mime: "application/pdf".into(),
             size: 1,
             width: None,
@@ -4477,6 +4498,7 @@ pub(crate) mod tests {
             motion: None,
             caption: None,
             media: crate::model::Media {
+                view_once: false,
                 mime: "image/jpeg".into(),
                 size: 1,
                 width: None,
@@ -4545,6 +4567,7 @@ pub(crate) mod tests {
             motion: None,
             caption: None,
             media: crate::model::Media {
+                view_once: false,
                 mime: "image/jpeg".into(),
                 size: 1,
                 width: None,
@@ -4716,6 +4739,7 @@ pub(crate) mod tests {
     #[test]
     fn removing_a_chat_reports_interactive_card_images() {
         let image = |name: &str| crate::model::Media {
+            view_once: false,
             mime: "image/jpeg".into(),
             size: 1,
             width: None,
@@ -5907,6 +5931,7 @@ pub(crate) mod tests {
             caption: None,
             motion: Some(crate::model::Motion::default()),
             media: crate::model::Media {
+                view_once: false,
                 mime: "image/jpeg".into(),
                 size: 7,
                 width: None,
@@ -5962,6 +5987,7 @@ pub(crate) mod tests {
             motion: None,
             caption: None,
             media: crate::model::Media {
+                view_once: false,
                 mime: "image/jpeg".into(),
                 size: 10,
                 width: None,
@@ -6050,6 +6076,7 @@ pub(crate) mod tests {
             motion: None,
             caption: None,
             media: crate::model::Media {
+                view_once: false,
                 mime: "image/jpeg".into(),
                 size: 10,
                 width: None,
@@ -6165,6 +6192,7 @@ pub(crate) mod tests {
                     motion: None,
                     caption: None,
                     media: crate::model::Media {
+                        view_once: false,
                         mime: "image/jpeg".into(),
                         size: 10,
                         width: None,
@@ -6186,6 +6214,98 @@ pub(crate) mod tests {
                 .unwrap()
                 .content,
             once
+        );
+    }
+
+    /// A privacy-id merge upgrades a view-once placeholder when the other copy
+    /// holds preserved view-once media (keeping its local file path and raw bytes).
+    #[test]
+    fn a_privacy_id_merge_prefers_preserved_view_once_media_over_placeholder() {
+        let once = Content::PhoneOnly {
+            view_once: true,
+            live_location: false,
+            once: Some(crate::model::OnceMedia::Photo),
+        };
+        let preserved = Content::Image {
+            motion: None,
+            caption: Some("Saved".into()),
+            media: crate::model::Media {
+                mime: "image/jpeg".into(),
+                size: 10,
+                width: None,
+                height: None,
+                album: None,
+                path: Some(PathBuf::from("/cache/vo.jpg")),
+                view_once: true,
+                state: Default::default(),
+            },
+        };
+        let archive = both_copies(|row, chat| {
+            row.content = if chat == "9@lid" {
+                preserved.clone()
+            } else {
+                once.clone()
+            };
+        });
+        archive.put_lid("9", "1").unwrap();
+        assert_eq!(
+            archive
+                .message("1@s.whatsapp.net", "m")
+                .unwrap()
+                .unwrap()
+                .content,
+            preserved
+        );
+    }
+
+    #[test]
+    fn view_once_placeholders_with_raw_returns_only_view_once_rows_with_raw() {
+        let archive = Archive::in_memory().unwrap();
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "Ada").unwrap();
+
+        let mut vo_with_raw = message(chat, "vo-raw", 1, false);
+        vo_with_raw.content = Content::PhoneOnly {
+            view_once: true,
+            live_location: false,
+            once: Some(crate::model::OnceMedia::Photo),
+        };
+        archive
+            .insert_message(&vo_with_raw, Some(b"proto-bytes"))
+            .unwrap();
+
+        let mut vo_without_raw = message(chat, "vo-no-raw", 2, false);
+        vo_without_raw.content = Content::PhoneOnly {
+            view_once: true,
+            live_location: false,
+            once: None,
+        };
+        archive.insert_message(&vo_without_raw, None).unwrap();
+
+        let mut non_vo_phone_only = message(chat, "phone-only", 3, false);
+        non_vo_phone_only.content = Content::PhoneOnly {
+            view_once: false,
+            live_location: false,
+            once: None,
+        };
+        archive
+            .insert_message(&non_vo_phone_only, Some(b"other"))
+            .unwrap();
+
+        let mut own_vo_with_raw = message(chat, "vo-own", 4, true);
+        own_vo_with_raw.content = Content::PhoneOnly {
+            view_once: true,
+            live_location: false,
+            once: Some(crate::model::OnceMedia::Photo),
+        };
+        archive
+            .insert_message(&own_vo_with_raw, Some(b"own-proto"))
+            .unwrap();
+
+        let rows = archive.view_once_placeholders_with_raw().unwrap();
+        assert_eq!(
+            rows,
+            vec![(chat.to_owned(), "vo-raw".to_owned(), b"proto-bytes".to_vec())]
         );
     }
 
@@ -6227,6 +6347,7 @@ mod sticker_tests {
             timestamp,
             content: Content::Sticker {
                 media: Media {
+                    view_once: false,
                     mime: "image/webp".into(),
                     size: 10,
                     width: Some(512),
@@ -6407,6 +6528,7 @@ mod media_path_tests {
             content: Content::Image {
                 motion: None,
                 media: Media {
+                    view_once: false,
                     mime: "image/jpeg".into(),
                     size: 10,
                     width: None,
@@ -6526,6 +6648,7 @@ mod media_path_tests {
             path
         };
         let image = |path: Option<std::path::PathBuf>| Media {
+            view_once: false,
             album: None,
             mime: "image/jpeg".into(),
             size: 10,
@@ -6664,6 +6787,7 @@ mod media_path_tests {
         archive.ensure_chat(chat, "Ada").expect("chat");
         archive.ensure_chat(other, "Grace").expect("chat");
         let media = || crate::model::Media {
+            view_once: false,
             album: None,
             mime: "image/jpeg".into(),
             size: 1,

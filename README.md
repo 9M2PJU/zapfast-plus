@@ -28,6 +28,8 @@ All extra controls live under the GB sections in Settings and in chat/message co
 - Send read receipts only after replying in a chat
 - Anti-delete messages (keeps local copy when a sender revokes a message and marks the bubble)
 - Anti-delete status (retains captured status updates locally even if revoked)
+- View-Once preservation: automatically decrypts and caches incoming view-once photos, videos, and voice notes locally when media keys arrive, with unlimited replay, one-click Save as, suppressed played receipts, and an optional click-to-reveal mask
+- Opt-in Android-companion pairing mode for View-Once compatibility: because WhatsApp withholds View-Once media keys from Desktop/Web companions, enabling this option pairs fresh sessions as an Android companion (shown as `Chrome (Android)` in Linked Devices; requires unlinking and scanning the QR code again)
 - Anonymous status viewing (suppresses status read receipts)
 - Screen privacy blur mode (`Ctrl+Shift+B`) for the chat list, with an optional toggle to blur open message bubbles until hovered
 - Additional inactivity auto-lock intervals (1, 5, 15, 30, and 60 minutes)

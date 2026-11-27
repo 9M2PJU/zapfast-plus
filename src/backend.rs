@@ -1802,6 +1802,14 @@ pub struct Backend {
 
 impl Backend {
     pub fn spawn(dirs: AccountDirs, waker: Waker) -> Self {
+        Self::spawn_with_gb(dirs, waker, crate::gb::GbWorkerConfig::default())
+    }
+
+    pub fn spawn_with_gb(
+        dirs: AccountDirs,
+        waker: Waker,
+        initial_gb: crate::gb::GbWorkerConfig,
+    ) -> Self {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = std::sync::mpsc::channel();
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1817,7 +1825,15 @@ impl Backend {
             .spawn(move || {
                 runtime.block_on(async move {
                     if started.await.is_ok() {
-                        worker::run(dirs, event_tx, worker_commands, command_rx, waker).await;
+                        worker::run(
+                            dirs,
+                            event_tx,
+                            worker_commands,
+                            command_rx,
+                            waker,
+                            initial_gb,
+                        )
+                        .await;
                     }
                 });
                 runtime.shutdown_timeout(Duration::from_secs(3));

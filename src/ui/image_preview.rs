@@ -255,6 +255,12 @@ fn header(
     // again and leaving the viewer.
     let saved = item.and_then(|item| item.path.clone());
     let has_message = item.is_some();
+    let is_view_once = item.is_some_and(|item| item.view_once)
+        || app
+            .conversations
+            .get(chat)
+            .and_then(|conversation| conversation.message(&message))
+            .is_some_and(|row| row.content.is_view_once_media());
     // A motion photo's clip, when the photo on screen has one.
     let motion = app
         .conversations
@@ -495,6 +501,23 @@ fn header(
             // Last, so it takes what the actions left, scrolling if it needs
             // more rather than drawn under them.
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                if is_view_once {
+                    Frame::new()
+                        .fill(palette.accent.gamma_multiply(0.18))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            theme::icon(ui, Icon::ViewOnce, 13.0, palette.accent);
+                            theme::text(
+                                ui,
+                                "Visualização única",
+                                theme::medium(11.5),
+                                palette.accent,
+                            );
+                        });
+                    ui.add_space(6.0);
+                }
                 crate::ui::widgets::scrolling_text(
                     ui,
                     &title,
@@ -1146,6 +1169,7 @@ mod tile_tests {
                     .write_to(&mut png, image::ImageFormat::Png)
                     .unwrap();
                 let item = MediaItem {
+                    view_once: false,
                     card: None,
                     id: "crop-fixture".into(),
                     timestamp: 0,
@@ -1229,6 +1253,7 @@ mod tile_tests {
                 .save(&path)
                 .unwrap();
             let item = MediaItem {
+                view_once: false,
                 id: "test".into(),
                 card: None,
                 timestamp: 0,
@@ -1287,6 +1312,7 @@ mod tile_tests {
     #[test]
     fn a_tile_prefers_the_stored_thumbnail_then_the_downloaded_file() {
         let stored = MediaItem {
+            view_once: false,
             card: None,
             id: "m1".into(),
             timestamp: 0,

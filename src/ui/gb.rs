@@ -124,6 +124,61 @@ fn privacy_section(app: &App) -> Section {
         },
     );
 
+    // Visualização única: preservação, máscara ao clicar e modo de pareamento Android
+    s.row(
+        "Visualizar e preservar visualização única",
+        "Descriptografa e salva localmente fotos, vídeos e áudios de visualização única quando as chaves de mídia chegam ao dispositivo, permitindo rever sem limite, salvar o arquivo e sem enviar recibo de abertura.",
+        |ui, app| {
+            gb_switch(
+                ui,
+                app,
+                |g| g.preserve_view_once,
+                |g, v| g.preserve_view_once = v,
+            );
+        },
+    );
+
+    s.row(
+        "Ocultar prévia até clicar (visualização única)",
+        "Mostra a mídia de visualização única preservada como um cartão discreto até você clicar para revelar, com opção de ocultar novamente.",
+        |ui, app| {
+            gb_switch(
+                ui,
+                app,
+                |g| g.view_once_reveal_on_click,
+                |g, v| g.view_once_reveal_on_click = v,
+            );
+        },
+    );
+
+    let linked = app.is_linked();
+    s.row(
+        "Pareamento compatível com visualização única (modo Android)",
+        "O WhatsApp não envia chaves de visualização única para sessões Desktop/Web. Ativar esta opção registra o PC como dispositivo conectado Android (exibido como Chrome (Android) em Aparelhos conectados) e exige desvincular e ler o QR Code novamente.",
+        move |ui, app| {
+            gb_switch(
+                ui,
+                app,
+                |g| g.view_once_android_pairing,
+                |g, v| g.view_once_android_pairing = v,
+            );
+            if linked {
+                ui.add_space(6.0);
+                if theme::soft_button(
+                    ui,
+                    &palette,
+                    Some(Icon::Smartphone),
+                    "Desvincular para parear…",
+                    false,
+                )
+                .clicked()
+                {
+                    app.actions.push(Action::ShowDialog(Dialog::ConfirmUnlink));
+                }
+            }
+        },
+    );
+
     // #7 Visualizar status anonimamente
     s.row(
         "Visualizar status anonimamente",

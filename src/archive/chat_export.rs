@@ -345,6 +345,7 @@ mod tests {
         let mut row = message(CHAT, id, 100, false);
         row.content = Content::Document {
             media: Media {
+                view_once: false,
                 mime: "application/pdf".into(),
                 size: 4,
                 width: None,

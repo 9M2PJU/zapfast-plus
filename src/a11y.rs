@@ -241,6 +241,7 @@ pub fn content_description(locale: Locale, content: &Content, text: &str) -> Str
             file_name.clone(),
             text.to_owned(),
         ]),
+        Content::Sticker { audio: Some(_), .. } => gettext(locale, "Audio sticker").into_owned(),
         Content::Sticker { .. } => gettext(locale, "Sticker").into_owned(),
         Content::StickerPack { name, .. } => join(vec![
             gettext(locale, "Sticker pack").into_owned(),

@@ -5246,6 +5246,7 @@ fn message_copy_row(
         }),
         Content::Audio { .. } => Some("[audio]".to_owned()),
         Content::Document { file_name, .. } => Some(format!("[document: {file_name}]")),
+        Content::Sticker { audio: Some(_), .. } => Some("[audio sticker]".to_owned()),
         Content::Sticker { .. } => Some("[sticker]".to_owned()),
         Content::Location { .. } => Some("[location]".to_owned()),
         Content::LiveLocation { ended, .. } => Some(
@@ -7759,29 +7760,35 @@ fn context_menu(
     if delete_for_me.clicked() {
         actions.push(delete_for_me_action(chat, &message.id));
     }
-    if let Content::Sticker { media, .. } = &message.content
+    if let Content::Sticker { media, audio, .. } = &message.content
         && let Some(path) = &media.path
-        && path.extension().is_none_or(|extension| extension != "was")
     {
-        if widgets::menu_item(
-            ui,
-            &palette,
-            Some(Icon::Star),
-            &crate::i18n::gettext(view.locale, "Add to favorites"),
-        ) {
-            actions.push(Action::SaveSticker(path.clone()));
+        if audio.is_some()
+            && widgets::menu_item(ui, &palette, Some(Icon::Sticker), "Ampliar figurinha")
+        {
+            actions.push(Action::PreviewSticker(path.clone()));
         }
-        if widgets::menu_item(ui, &palette, Some(Icon::Download), "Salvar figurinha (PNG)") {
-            actions.push(Action::GbExportSticker {
-                path: path.clone(),
-                as_png: true,
-            });
-        }
-        if widgets::menu_item(ui, &palette, Some(Icon::Download), "Salvar figurinha (WebP)") {
-            actions.push(Action::GbExportSticker {
-                path: path.clone(),
-                as_png: false,
-            });
+        if path.extension().is_none_or(|extension| extension != "was") {
+            if widgets::menu_item(
+                ui,
+                &palette,
+                Some(Icon::Star),
+                &crate::i18n::gettext(view.locale, "Add to favorites"),
+            ) {
+                actions.push(Action::SaveSticker(path.clone()));
+            }
+            if widgets::menu_item(ui, &palette, Some(Icon::Download), "Salvar figurinha (PNG)") {
+                actions.push(Action::GbExportSticker {
+                    path: path.clone(),
+                    as_png: true,
+                });
+            }
+            if widgets::menu_item(ui, &palette, Some(Icon::Download), "Salvar figurinha (WebP)") {
+                actions.push(Action::GbExportSticker {
+                    path: path.clone(),
+                    as_png: false,
+                });
+            }
         }
     }
     if let Some(media) = message.content.media() {
@@ -8468,8 +8475,15 @@ fn content(
                 )
             }
         }
-        Content::Sticker { media, animated } => {
-            picture(ui, view, message, media, width, Some(*animated), actions);
+        Content::Sticker {
+            media,
+            animated,
+            audio,
+        } => {
+            let drawn = picture(ui, view, message, media, width, Some(*animated), actions);
+            if let Some(audio) = audio {
+                sticker_audio_control(ui, view, message, audio, drawn, actions);
+            }
             None
         }
         Content::Video {
@@ -10455,6 +10469,12 @@ fn picture(
         None => (width.min(PICTURE_WIDTH), PICTURE_HEIGHT),
     };
     if let Some(path) = &media.path {
+        let has_sticker_audio = matches!(
+            &message.content,
+            Content::Sticker { audio: Some(_), .. }
+        );
+        let playing_sticker_audio = has_sticker_audio
+            && view.player.status(&message.id).state == crate::audio::State::Playing;
         // Phones often leave a sticker's animated flag out, so a downloaded
         // file that says it moves is played as well.
         let sticker = sticker.map(|animated| animated || crate::ui::picker::moves(ui.ctx(), path));
@@ -10463,10 +10483,20 @@ fn picture(
                 media.width.unwrap_or(180) as f32,
                 media.height.unwrap_or(180) as f32,
             );
-            let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+            let sense = if has_sticker_audio {
+                Sense::hover()
+            } else {
+                Sense::click()
+            };
+            let (rect, response) = ui.allocate_exact_size(size, sense);
             let mut unreadable = false;
             if ui.is_rect_visible(rect) {
-                match animation::frame(ui, path, rect, view.animate && response.hovered()) {
+                match animation::frame(
+                    ui,
+                    path,
+                    rect,
+                    view.animate && (response.hovered() || playing_sticker_audio),
+                ) {
                     animation::Frame::Ready(texture) => {
                         ui.painter().image(
                             texture.id(),
@@ -10486,9 +10516,10 @@ fn picture(
             }
             if unreadable {
                 actions.push(unreadable_media(view, message, path));
-            } else if response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
+            } else if !has_sticker_audio
+                && response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
             {
                 actions.push(Action::PreviewSticker(path.clone()));
             }
@@ -10524,16 +10555,22 @@ fn picture(
                         .data_mut(|data| data.insert_temp(pixels_id, texture.size));
                 }
                 let size = fit(texture.size);
+                let sense = if has_sticker_audio {
+                    Sense::hover()
+                } else {
+                    Sense::click()
+                };
                 let response = ui.add(
                     image
                         .fit_to_exact_size(size)
                         .corner_radius(if sticker.is_some() { 0.0 } else { radius })
-                        .sense(Sense::click()),
+                        .sense(sense),
                 );
                 let rect = response.rect;
-                if response
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
+                if !has_sticker_audio
+                    && response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
                 {
                     let action = match sticker {
                         Some(_) => Action::PreviewSticker(path.clone()),
@@ -10775,6 +10812,157 @@ fn motion_clip(
     if let MediaState::Failed(error) = &motion.state {
         response.on_hover_text(error);
     }
+}
+
+/// Overlay sound control and click-to-play handler for a WhatsApp audio sticker.
+fn sticker_audio_control(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    message: &Message,
+    audio: &crate::model::StickerAudio,
+    sticker_rect: Rect,
+    actions: &mut Vec<Action>,
+) {
+    use crate::audio::State;
+    let palette = view.palette;
+    let status = view.player.status(&message.id);
+    let playing = status.state == State::Playing;
+    let loading = status.state == State::Loading || matches!(audio.state, MediaState::Downloading);
+    let failed = matches!(audio.state, MediaState::Failed(_));
+
+    // Auto-download the sticker's sound clip when scrolled into view, just like
+    // the sticker image itself, so playback starts immediately on click.
+    if ui.is_rect_visible(sticker_rect)
+        && view.connected
+        && audio.path.is_none()
+        && matches!(audio.state, MediaState::Idle)
+        && audio.size <= crate::model::ATTACHMENT_DOWNLOAD_LIMIT
+    {
+        actions.push(Action::DownloadStickerAudio {
+            chat: view.chat.id.clone(),
+            message: message.id.clone(),
+            play: false,
+        });
+    }
+
+    let response = ui
+        .interact(
+            sticker_rect,
+            bubble_id(&view.chat.id, &message.id).with("sticker-audio"),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.clicked() {
+        match &audio.path {
+            Some(path) => actions.push(Action::PlayStickerAudio {
+                message: message.id.clone(),
+                path: path.clone(),
+            }),
+            None => actions.push(Action::DownloadStickerAudio {
+                chat: view.chat.id.clone(),
+                message: message.id.clone(),
+                play: true,
+            }),
+        }
+    }
+
+    if !ui.is_rect_visible(sticker_rect) {
+        return;
+    }
+
+    let label = if playing || status.state == State::Paused {
+        let secs = if status.total > Duration::ZERO {
+            status
+                .total
+                .saturating_sub(status.position)
+                .as_secs()
+                .max(if playing { 1 } else { 0 }) as u32
+        } else {
+            status.position.as_secs() as u32
+        };
+        Some(crate::util::duration(secs))
+    } else {
+        audio.seconds.filter(|&s| s > 0).map(crate::util::duration)
+    };
+
+    let height = 24.0;
+    let icon_size = 13.0;
+    let text_color = if playing {
+        palette.on_accent
+    } else {
+        palette.text
+    };
+    let galley = label.as_ref().map(|text| {
+        ui.painter().layout_no_wrap(
+            text.clone(),
+            theme::tabular(fastframe_fonts::Weight::SemiBold, 11.0),
+            text_color,
+        )
+    });
+    let width = match &galley {
+        Some(g) => 8.0 + icon_size + 4.0 + g.size().x + 8.0,
+        None => 26.0,
+    };
+    let pill = Rect::from_min_size(
+        pos2(
+            sticker_rect.right() - width - 6.0,
+            sticker_rect.bottom() - height - 6.0,
+        ),
+        vec2(width, height),
+    );
+    let radius = height / 2.0;
+    let (fill, stroke, icon_color) = if playing {
+        (palette.accent, Stroke::NONE, palette.on_accent)
+    } else if failed {
+        (
+            palette.overlay.gamma_multiply(0.92),
+            Stroke::new(1.0, palette.danger),
+            palette.danger,
+        )
+    } else {
+        let border = if response.hovered() {
+            palette.accent
+        } else {
+            palette.outline
+        };
+        (
+            palette.overlay.gamma_multiply(0.92),
+            Stroke::new(1.0, border),
+            palette.accent,
+        )
+    };
+    ui.painter().rect_filled(pill, radius, fill);
+    if stroke != Stroke::NONE {
+        ui.painter()
+            .rect_stroke(pill, radius, stroke, egui::StrokeKind::Inside);
+    }
+    let icon_center = match &galley {
+        Some(_) => pos2(pill.left() + 8.0 + icon_size / 2.0, pill.center().y),
+        None => pill.center(),
+    };
+    let icon_rect = Rect::from_center_size(icon_center, Vec2::splat(icon_size));
+    if loading {
+        theme::paint_spinner(ui, icon_rect, icon_size, icon_color);
+    } else if failed {
+        theme::paint_icon(ui, Icon::CircleAlert, icon_rect, icon_size, icon_color);
+    } else if playing {
+        theme::paint_icon(ui, Icon::Pause, icon_rect, icon_size, icon_color);
+    } else {
+        theme::paint_icon(ui, Icon::Volume2, icon_rect, icon_size, icon_color);
+    }
+    if let Some(galley) = galley {
+        let pos = pos2(
+            icon_rect.right() + 4.0,
+            pill.center().y - galley.size().y / 2.0,
+        );
+        ui.painter().galley(pos, galley, text_color);
+    }
+    let tooltip = match &audio.state {
+        MediaState::Failed(error) => error.as_str(),
+        _ if playing => "Pausar áudio da figurinha",
+        _ => "Tocar áudio da figurinha",
+    };
+    response.on_hover_text(tooltip);
 }
 
 /// Whether this content downloads on its own once drawn, as the bubbles decide
@@ -13929,6 +14117,7 @@ mod reaction_tests {
             row(Content::Sticker {
                 media: media("image/webp", path, Idle),
                 animated: false,
+                audio: None,
             }),
         ]
     }

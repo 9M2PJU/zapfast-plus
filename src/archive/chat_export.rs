@@ -311,6 +311,9 @@ fn attachments(content: &Content) -> Vec<(Option<PathBuf>, String)> {
             motion: Some(motion),
             ..
         } => files.push((motion.path.clone(), "motion.mp4".into())),
+        Content::Sticker {
+            audio: Some(audio), ..
+        } => files.push((audio.path.clone(), "sticker-audio.ogg".into())),
         Content::Interactive {
             card: Some(card), ..
         } => {

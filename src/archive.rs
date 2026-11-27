@@ -1212,6 +1212,39 @@ impl Archive {
         rows.collect()
     }
 
+    /// Records the downloaded audio path for an audio sticker.
+    pub fn put_sticker_audio_path(
+        &self,
+        chat: &str,
+        id: &str,
+        path: Option<&Path>,
+    ) -> Result<bool> {
+        let Some(mut message) = self.message(chat, id)? else {
+            return Ok(false);
+        };
+        if let Content::Sticker { audio, .. } = &mut message.content {
+            audio.get_or_insert_default().path = path.map(Path::to_path_buf);
+            return self.set_content(chat, id, &message.content, message.edited);
+        }
+        Ok(false)
+    }
+
+    /// Returns all recorded audio-sticker clip paths.
+    pub fn sticker_audio_paths(&self) -> Result<Vec<(String, String, PathBuf)>> {
+        let mut statement = self.connection.prepare(
+            "SELECT chat, id, json_extract(content, '$.audio.path') AS path
+             FROM messages WHERE path IS NOT NULL",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                PathBuf::from(row.get::<_, String>(2)?),
+            ))
+        })?;
+        rows.collect()
+    }
+
     /// Returns all recorded attachment paths.
     pub fn media_paths(&self) -> Result<Vec<(String, String, std::path::PathBuf)>> {
         let mut statement = self.connection.prepare(
@@ -2492,6 +2525,8 @@ impl Archive {
                  SELECT json_extract(m.content, '$.card.image.path') FROM messages m WHERE {filter}
                  UNION ALL
                  SELECT json_extract(m.content, '$.motion.path') FROM messages m WHERE {filter}
+                 UNION ALL
+                 SELECT json_extract(m.content, '$.audio.path') FROM messages m WHERE {filter}
                  UNION ALL
                  SELECT json_extract(c.value, '$.image.path')
                  FROM messages m, json_each(m.content, '$.card.carousel') c WHERE {filter}
@@ -6363,6 +6398,7 @@ mod sticker_tests {
                     state: MediaState::Idle,
                 },
                 animated: false,
+                audio: None,
             },
             status: Delivery::None,
             delivered_at: None,
@@ -6820,6 +6856,7 @@ mod media_path_tests {
                 Content::Sticker {
                     media: media(),
                     animated: false,
+                    audio: None,
                 },
             ),
             (

@@ -825,6 +825,9 @@ pub enum Content {
     Sticker {
         media: Media,
         animated: bool,
+        /// Optional audio track attached to a WhatsApp audio sticker.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio: Option<StickerAudio>,
     },
     /// A WhatsApp sticker pack shared in a chat. Its stickers download when
     /// someone opens it.
@@ -1467,6 +1470,7 @@ impl Content {
                 }
             }
             Self::Document { file_name, .. } => format!("Document: {file_name}"),
+            Self::Sticker { audio: Some(_), .. } => "Audio sticker".to_owned(),
             Self::Sticker { .. } => "Sticker".to_owned(),
             Self::StickerPack { name, .. } => format!("Sticker pack: {name}"),
             Self::Location { name, .. } => match name {
@@ -1614,6 +1618,17 @@ impl Content {
             *new = Some(old.clone());
         }
         if let (
+            Self::Sticker {
+                audio: Some(new), ..
+            },
+            Self::Sticker {
+                audio: Some(old), ..
+            },
+        ) = (&mut *self, old)
+        {
+            new.path = old.path.clone();
+        }
+        if let (
             Self::Interactive {
                 card: Some(new), ..
             },
@@ -1644,6 +1659,18 @@ impl Content {
             Self::Image { motion: new, .. },
             Self::Image {
                 motion: Some(old), ..
+            },
+        ) = (&mut *self, other)
+            && new
+                .as_ref()
+                .is_none_or(|new| new.path.is_none() && old.path.is_some())
+        {
+            *new = Some(old.clone());
+        }
+        if let (
+            Self::Sticker { audio: new, .. },
+            Self::Sticker {
+                audio: Some(old), ..
             },
         ) = (&mut *self, other)
             && new
@@ -1690,6 +1717,9 @@ impl Content {
                 motion: Some(motion),
                 ..
             } => forget(&mut motion.path, &mut motion.state),
+            Self::Sticker {
+                audio: Some(audio), ..
+            } => forget(&mut audio.path, &mut audio.state),
             Self::Interactive {
                 card: Some(card), ..
             } => {
@@ -1903,6 +1933,26 @@ pub struct Motion {
     /// Decrypted downloaded file.
     #[serde(default)]
     pub path: Option<PathBuf>,
+    /// Non-persisted download state.
+    #[serde(skip)]
+    pub state: MediaState,
+}
+
+/// An audio sticker's sound clip. Its download keys stay in the archive.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StickerAudio {
+    /// Decrypted downloaded audio file.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// MIME type reported by WhatsApp (e.g. `audio/ogg; codecs=opus` or `audio/mp4`).
+    #[serde(default)]
+    pub mime: String,
+    /// Duration in seconds when reported by WhatsApp.
+    #[serde(default)]
+    pub seconds: Option<u32>,
+    /// Size in bytes when reported by WhatsApp.
+    #[serde(default)]
+    pub size: u64,
     /// Non-persisted download state.
     #[serde(skip)]
     pub state: MediaState,
@@ -2952,6 +3002,17 @@ pub enum Action {
     ToggleMotion {
         chat: ChatId,
         message: String,
+    },
+    /// Downloads an audio sticker's sound clip, optionally playing it once ready.
+    DownloadStickerAudio {
+        chat: ChatId,
+        message: String,
+        play: bool,
+    },
+    /// Plays or pauses a downloaded audio sticker's sound clip at 1x speed.
+    PlayStickerAudio {
+        message: String,
+        path: PathBuf,
     },
     /// Plays or pauses a downloaded voice or audio message.
     PlayVoice {
@@ -4535,6 +4596,7 @@ mod tests {
                 Content::Sticker {
                     media: media(),
                     animated: false,
+                    audio: None,
                 },
             ),
             row(

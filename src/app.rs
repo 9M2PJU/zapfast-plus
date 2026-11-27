@@ -5001,14 +5001,12 @@ impl App {
             }
             Event::StatusUpdate(entry) => {
                 self.gb.upsert_status(entry);
-                let path = self.dirs.state.join("statuses.json");
-                self.gb.save_statuses(&path);
+                self.save_gb_statuses();
             }
             Event::StatusRevoked { id } => {
                 let anti = self.settings.gb.anti_delete_status;
                 if self.gb.handle_status_revoke(&id, anti) {
-                    let path = self.dirs.state.join("statuses.json");
-                    self.gb.save_statuses(&path);
+                    self.save_gb_statuses();
                 }
             }
             Event::Error(message) => {
@@ -8791,10 +8789,19 @@ impl App {
             Action::GbExportSticker { path, as_png } => {
                 let dest_dir =
                     crate::gb::resolve_downloads_dir(self.settings.download_folder.as_deref());
-                match crate::gb::export_sticker_file(&path, &dest_dir, as_png) {
-                    Ok(saved) => self.toast(format!("Figurinha salva em {}", saved.display())),
-                    Err(err) => self.toast_error(err),
-                }
+                let tx = self.gb.ensure_bg_channel();
+                let waker = self.waker.clone();
+                std::thread::spawn(move || {
+                    let event = match crate::gb::export_sticker_file(&path, &dest_dir, as_png) {
+                        Ok(saved) => crate::gb::GbBgEvent::ToastOk(format!(
+                            "Figurinha salva em {}",
+                            saved.display()
+                        )),
+                        Err(err) => crate::gb::GbBgEvent::ToastErr(err),
+                    };
+                    let _ = tx.send(event);
+                    waker.wake();
+                });
             }
             Action::GbDownloadAllChatMedia(chat) => {
                 let label = self
@@ -8808,40 +8815,39 @@ impl App {
                     .unwrap_or_default();
                 let dest_dir =
                     crate::gb::resolve_downloads_dir(self.settings.download_folder.as_deref());
-                match crate::gb::export_chat_media(&label, &messages, &dest_dir) {
-                    Ok((copied, missing, folder)) => {
-                        let queued = missing.len();
-                        for msg_id in missing {
-                            self.backend.send(Command::Download {
-                                manual: true,
-                                card: None,
-                                chat: chat.clone(),
-                                message: msg_id,
-                            });
-                        }
-                        if queued > 0 {
-                            self.toast(format!(
-                                "{copied} mídia(s) salva(s) em {}; baixando mais {queued} pendente(s)",
-                                folder.display()
-                            ));
-                        } else {
-                            self.toast(format!(
-                                "{copied} mídia(s) exportada(s) para {}",
-                                folder.display()
-                            ));
-                        }
-                    }
-                    Err(err) => self.toast_error(err),
-                }
+                let tx = self.gb.ensure_bg_channel();
+                let waker = self.waker.clone();
+                std::thread::spawn(move || {
+                    let event = match crate::gb::export_chat_media(&label, &messages, &dest_dir) {
+                        Ok((copied, missing, folder)) => crate::gb::GbBgEvent::ChatMediaExported {
+                            chat,
+                            copied,
+                            missing,
+                            folder,
+                        },
+                        Err(err) => crate::gb::GbBgEvent::ToastErr(err),
+                    };
+                    let _ = tx.send(event);
+                    waker.wake();
+                });
             }
             Action::GbSaveStatus(status_id) => {
                 if let Some(entry) = self.gb.statuses.iter().find(|s| s.id == status_id).cloned() {
                     let dest_dir =
                         crate::gb::resolve_downloads_dir(self.settings.download_folder.as_deref());
-                    match crate::gb::save_status_media(&entry, &dest_dir) {
-                        Ok(saved) => self.toast(format!("Status salvo em {}", saved.display())),
-                        Err(err) => self.toast_error(err),
-                    }
+                    let tx = self.gb.ensure_bg_channel();
+                    let waker = self.waker.clone();
+                    std::thread::spawn(move || {
+                        let event = match crate::gb::save_status_media(&entry, &dest_dir) {
+                            Ok(saved) => crate::gb::GbBgEvent::ToastOk(format!(
+                                "Status salvo em {}",
+                                saved.display()
+                            )),
+                            Err(err) => crate::gb::GbBgEvent::ToastErr(err),
+                        };
+                        let _ = tx.send(event);
+                        waker.wake();
+                    });
                 }
             }
             Action::GbMarkStatusViewed(status_id) => {
@@ -8850,8 +8856,7 @@ impl App {
                     entry.viewed = true;
                     let sender = entry.sender.clone();
                     let id = entry.id.clone();
-                    let path = self.dirs.state.join("statuses.json");
-                    self.gb.save_statuses(&path);
+                    self.save_gb_statuses();
                     if first_view
                         && !self.settings.gb.anonymous_status_view
                         && !self.settings.gb.ghost_mode
@@ -8885,23 +8890,17 @@ impl App {
                 self.mark_settings_dirty();
             }
             Action::GbPickChatWallpaperImage(chat) => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-                    .pick_file()
-                {
-                    let entry = self
-                        .settings
-                        .gb
-                        .chat_wallpapers
-                        .entry(chat)
-                        .or_insert(crate::gb::ChatWallpaper {
-                            color: None,
-                            image: None,
-                        });
-                    entry.image = Some(path);
-                    self.mark_settings_dirty();
-                    self.toast("Imagem de papel de parede aplicada nesta conversa");
-                }
+                let tx = self.gb.ensure_bg_channel();
+                let waker = self.waker.clone();
+                std::thread::spawn(move || {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                        .pick_file()
+                    {
+                        let _ = tx.send(crate::gb::GbBgEvent::ChatWallpaperPicked { chat, path });
+                        waker.wake();
+                    }
+                });
             }
             Action::GbSendConfirmedSticker => {
                 self.dialog = None;
@@ -12809,10 +12808,71 @@ impl App {
         });
     }
 
-    /// Polls translations, per-chat wallpaper decoding, scheduled sends, and reminders.
+    /// Queues an asynchronous private write of `statuses.json` off the UI thread.
+    fn save_gb_statuses(&mut self) {
+        if let Some(json) = self.gb.statuses_json() {
+            let path = self.dirs.state.join("statuses.json");
+            self.files
+                .write(&path, json, fastframe_file::Access::Private);
+        }
+    }
+
+    /// Polls translations, background exports/dialogs, per-chat wallpaper decoding,
+    /// scheduled sends, and reminders.
     fn tick_gb(&mut self, ctx: &egui::Context) {
         if self.gb.poll_translations() {
             ctx.request_repaint();
+        }
+        let bg_events = self.gb.drain_bg_events();
+        if !bg_events.is_empty() {
+            ctx.request_repaint();
+            for event in bg_events {
+                match event {
+                    crate::gb::GbBgEvent::ToastOk(msg) => self.toast(msg),
+                    crate::gb::GbBgEvent::ToastErr(err) => self.toast_error(err),
+                    crate::gb::GbBgEvent::ChatMediaExported {
+                        chat,
+                        copied,
+                        missing,
+                        folder,
+                    } => {
+                        let queued = missing.len();
+                        for msg_id in missing {
+                            self.backend.send(Command::Download {
+                                manual: true,
+                                card: None,
+                                chat: chat.clone(),
+                                message: msg_id,
+                            });
+                        }
+                        if queued > 0 {
+                            self.toast(format!(
+                                "{copied} mídia(s) salva(s) em {}; baixando mais {queued} pendente(s)",
+                                folder.display()
+                            ));
+                        } else {
+                            self.toast(format!(
+                                "{copied} mídia(s) exportada(s) para {}",
+                                folder.display()
+                            ));
+                        }
+                    }
+                    crate::gb::GbBgEvent::ChatWallpaperPicked { chat, path } => {
+                        let entry = self
+                            .settings
+                            .gb
+                            .chat_wallpapers
+                            .entry(chat)
+                            .or_insert(crate::gb::ChatWallpaper {
+                                color: None,
+                                image: None,
+                            });
+                        entry.image = Some(path);
+                        self.mark_settings_dirty();
+                        self.toast("Imagem de papel de parede aplicada nesta conversa");
+                    }
+                }
+            }
         }
         let wanted_wp = self
             .open_chat

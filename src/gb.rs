@@ -103,11 +103,9 @@ pub struct GbWorkerConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GbSettings {
-    // --- Privacidade e discrição (1-10) ---
+    // --- Privacidade e discrição ---
     /// 1. Freeze last seen / online presence.
     pub freeze_last_seen: bool,
-    /// 2. Hide "recording audio…" state (paired with `send_typing`).
-    pub hide_recording: bool,
     /// 3. Send read receipts only after replying in a chat.
     pub read_receipts_on_reply: bool,
     /// 4. Ghost mode: freeze last seen, hide typing/recording, block read/status receipts.
@@ -176,7 +174,6 @@ impl Default for GbSettings {
     fn default() -> Self {
         Self {
             freeze_last_seen: false,
-            hide_recording: false,
             read_receipts_on_reply: false,
             ghost_mode: false,
             anti_delete_messages: false,
@@ -281,6 +278,9 @@ pub struct GbRuntimeState {
     /// Background translation results channel (#16).
     pub translation_tx: Option<std::sync::mpsc::Sender<TranslationResult>>,
     pub translation_rx: Option<std::sync::mpsc::Receiver<TranslationResult>>,
+    /// Background disk / file-dialog results so the UI thread never blocks.
+    pub bg_tx: Option<std::sync::mpsc::Sender<GbBgEvent>>,
+    pub bg_rx: Option<std::sync::mpsc::Receiver<GbBgEvent>>,
     /// Per-chat cooldown timestamps (Unix secs) to prevent auto-reply loops (#12).
     pub auto_reply_cooldowns: HashMap<ChatId, i64>,
     /// Fired reminders currently shown as in-app alert banners (#20).
@@ -329,6 +329,22 @@ pub struct TranslationResult {
     pub result: Result<String, String>,
 }
 
+/// Completed background task delivered back to the UI thread without blocking it.
+pub enum GbBgEvent {
+    ToastOk(String),
+    ToastErr(String),
+    ChatMediaExported {
+        chat: ChatId,
+        copied: usize,
+        missing: Vec<String>,
+        folder: PathBuf,
+    },
+    ChatWallpaperPicked {
+        chat: ChatId,
+        path: PathBuf,
+    },
+}
+
 impl GbRuntimeState {
     pub fn ensure_translation_channel(&mut self) -> std::sync::mpsc::Sender<TranslationResult> {
         if let Some(tx) = &self.translation_tx {
@@ -338,6 +354,27 @@ impl GbRuntimeState {
         self.translation_tx = Some(tx.clone());
         self.translation_rx = Some(rx);
         tx
+    }
+
+    pub fn ensure_bg_channel(&mut self) -> std::sync::mpsc::Sender<GbBgEvent> {
+        if let Some(tx) = &self.bg_tx {
+            return tx.clone();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.bg_tx = Some(tx.clone());
+        self.bg_rx = Some(rx);
+        tx
+    }
+
+    pub fn drain_bg_events(&mut self) -> Vec<GbBgEvent> {
+        let Some(rx) = &self.bg_rx else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            out.push(item);
+        }
+        out
     }
 
     pub fn poll_translations(&mut self) -> bool {
@@ -356,7 +393,7 @@ impl GbRuntimeState {
         changed
     }
 
-    /// Loads saved status updates from `path` (best-effort).
+    /// Loads saved status updates from `path` (best-effort, startup only).
     pub fn load_statuses(&mut self, path: &Path) {
         if let Ok(raw) = std::fs::read_to_string(path)
             && let Ok(list) = serde_json::from_str::<Vec<StatusEntry>>(&raw)
@@ -365,17 +402,13 @@ impl GbRuntimeState {
         }
     }
 
-    /// Persists captured status updates (capped to the 200 newest entries).
-    pub fn save_statuses(&mut self, path: &Path) {
+    /// Serializes captured status updates (capped to the 200 newest entries)
+    /// so `App` can write them off the UI thread via `fastframe_file::Writer`.
+    pub fn statuses_json(&mut self) -> Option<String> {
         if self.statuses.len() > 200 {
             self.statuses.truncate(200);
         }
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(&self.statuses) {
-            let _ = std::fs::write(path, json);
-        }
+        serde_json::to_string_pretty(&self.statuses).ok()
     }
 
     pub fn upsert_status(&mut self, entry: StatusEntry) {
@@ -560,12 +593,17 @@ fn parse_gtx_translation(json: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-/// Resolves the user's Downloads folder (falling back to `download_folder` or `$HOME/Downloads`).
+/// Resolves the user's Downloads folder cross-platform (configured folder, OS
+/// Downloads directory via `directories`, `$HOME`/`%USERPROFILE%/Downloads`, or temp).
 pub fn resolve_downloads_dir(configured: Option<&Path>) -> PathBuf {
     if let Some(dir) = configured {
         return dir.to_path_buf();
     }
-    if let Ok(home) = std::env::var("HOME") {
+    if let Some(dl) = directories::UserDirs::new().and_then(|u| u.download_dir().map(Path::to_path_buf))
+    {
+        return dl;
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         let dl = PathBuf::from(home).join("Downloads");
         if dl.exists() {
             return dl;

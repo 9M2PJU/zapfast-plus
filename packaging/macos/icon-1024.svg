@@ -1,17 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
 <defs>
 <linearGradient id="bg" x1="0" y1="100" x2="0" y2="924" gradientUnits="userSpaceOnUse">
-<stop offset="0" stop-color="#1c2422"/>
-<stop offset="1" stop-color="#0b0e0d"/>
+<stop offset="0" stop-color="#171012"/>
+<stop offset="1" stop-color="#050507"/>
 </linearGradient>
 <linearGradient id="ed" x1="0" y1="100" x2="0" y2="924" gradientUnits="userSpaceOnUse">
-<stop offset="0" stop-color="#ffffff" stop-opacity="0.16"/>
-<stop offset="0.5" stop-color="#ffffff" stop-opacity="0.03"/>
-<stop offset="1" stop-color="#ffffff" stop-opacity="0.06"/>
+<stop offset="0" stop-color="#e52424" stop-opacity="0.25"/>
+<stop offset="0.5" stop-color="#ffffff" stop-opacity="0.04"/>
+<stop offset="1" stop-color="#ffffff" stop-opacity="0.07"/>
 </linearGradient>
 <radialGradient id="gl" cx="512" cy="540" r="420" gradientUnits="userSpaceOnUse">
-<stop offset="0" stop-color="#00a884" stop-opacity="0.26"/>
-<stop offset="0.75" stop-color="#00a884" stop-opacity="0"/>
+<stop offset="0" stop-color="#dc1414" stop-opacity="0.24"/>
+<stop offset="0.75" stop-color="#dc1414" stop-opacity="0"/>
 </radialGradient>
 <filter id="sh" color-interpolation-filters="sRGB" x="-30%" y="-30%" width="160%" height="160%">
 <feGaussianBlur in="SourceAlpha" stdDeviation="12"/>
@@ -28,7 +28,7 @@
 <feGaussianBlur in="SourceAlpha" stdDeviation="10"/>
 <feOffset dy="12"/>
 <feComponentTransfer>
-<feFuncA type="linear" slope="0.3"/>
+<feFuncA type="linear" slope="0.35"/>
 </feComponentTransfer>
 </filter>
 </defs>
@@ -40,39 +40,32 @@
 <g transform="translate(239.81 239.81) scale(4.2529)">
 <defs>
 <linearGradient id="m_b" x1="0" y1="2" x2="0" y2="126" gradientUnits="userSpaceOnUse">
-<stop offset="0" stop-color="#009676"/>
-<stop offset="1" stop-color="#006b55"/>
+<stop offset="0" stop-color="#19191d"/>
+<stop offset="1" stop-color="#050507"/>
 </linearGradient>
 <linearGradient id="m_f" x1="0" y1="8" x2="0" y2="120" gradientUnits="userSpaceOnUse">
-<stop offset="0" stop-color="#3ed3b0"/>
-<stop offset="0.55" stop-color="#00a884"/>
-<stop offset="1" stop-color="#008e70"/>
+<stop offset="0" stop-color="#0a0a0c"/>
+<stop offset="0.55" stop-color="#030304"/>
+<stop offset="1" stop-color="#000000"/>
 </linearGradient>
 <linearGradient id="m_r" x1="0" y1="8" x2="0" y2="120" gradientUnits="userSpaceOnUse">
-<stop offset="0" stop-color="#d9fff5"/>
-<stop offset="0.5" stop-color="#6fe3c8" stop-opacity="0.35"/>
-<stop offset="1" stop-color="#00574a" stop-opacity="0.9"/>
+<stop offset="0" stop-color="#e52424" stop-opacity="0.45"/>
+<stop offset="0.5" stop-color="#4d1214" stop-opacity="0.32"/>
+<stop offset="1" stop-color="#1d0708" stop-opacity="0.65"/>
 </linearGradient>
-<filter id="m_s" color-interpolation-filters="sRGB" x="-30%" y="-30%" width="160%" height="160%">
-<feGaussianBlur in="SourceAlpha" stdDeviation="1.6"/>
-<feOffset dy="1.6"/>
-<feComponentTransfer>
-<feFuncA type="linear" slope="0.3"/>
-</feComponentTransfer>
-<feMerge>
-<feMergeNode/>
-<feMergeNode in="SourceGraphic"/>
-</feMerge>
-</filter>
+<linearGradient id="m_red" x1="22" y1="22" x2="100" y2="100" gradientUnits="userSpaceOnUse">
+<stop offset="0" stop-color="#f72525"/>
+<stop offset="0.55" stop-color="#e01616"/>
+<stop offset="1" stop-color="#bd0e0e"/>
+</linearGradient>
 </defs>
 <circle cx="64" cy="64" r="62" fill="url(#m_b)"/>
-<circle cx="64" cy="64" r="54.4" fill="url(#m_f)"/>
-<circle cx="64" cy="64" r="55" fill="none" stroke="url(#m_r)" stroke-width="1.2"/>
-<g filter="url(#m_s)">
-<g transform="translate(23.35 21.13) scale(3.48)" fill="none" stroke="#0b0e0c" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+<circle cx="64" cy="64" r="55.5" fill="url(#m_f)"/>
+<circle cx="64" cy="64" r="56" fill="none" stroke="url(#m_r)" stroke-width="1.3"/>
+<g transform="translate(20.0 29.5) scale(2.85)" fill="none" stroke="url(#m_red)" stroke-width="2.38" stroke-linecap="round" stroke-linejoin="round">
 <path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/>
 </g>
-</g>
+<path d="M89.5 26.5V44.5M80.5 35.5H98.5" fill="none" stroke="url(#m_red)" stroke-width="6.8" stroke-linecap="round" stroke-linejoin="round"/>
 </g>
 </g>
 </svg>

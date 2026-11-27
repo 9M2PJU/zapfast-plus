@@ -43,7 +43,7 @@ fn privacy_section(app: &App) -> Section {
     // #4 Modo fantasma (master switch)
     s.row(
         "Modo fantasma",
-        "Congela visto por último, oculta digitando/gravando e bloqueia confirmações de leitura e status de uma vez.",
+        "Congela visto por último, oculta indicador de digitação e bloqueia confirmações de leitura e status de uma vez.",
         |ui, app| {
             let mut on = app.settings.gb.ghost_mode;
             let resp = widgets::switch(ui, &app.palette, &mut on);
@@ -65,15 +65,6 @@ fn privacy_section(app: &App) -> Section {
                 |g| g.freeze_last_seen,
                 |g, v| g.freeze_last_seen = v,
             );
-        },
-    );
-
-    // #2 Ocultar digitando / gravando áudio
-    s.row(
-        "Ocultar \"Gravando áudio…\"",
-        "Não envia o indicador de gravação de voz. Combine com \"Show when you are typing\" desativado acima.",
-        |ui, app| {
-            gb_switch(ui, app, |g| g.hide_recording, |g, v| g.hide_recording = v);
         },
     );
 
@@ -698,8 +689,8 @@ fn media_status_section(app: &App) -> Section {
 
     // #25 Enviar imagens sempre em qualidade máxima (HD)
     s.row(
-        "Enviar imagens em qualidade máxima (HD) por padrão",
-        "Usa compressão JPEG de alta fidelidade (qualidade 98) ao enviar fotos coladas ou convertidas.",
+        "Alta qualidade (JPEG 98) ao converter imagens",
+        "Usa qualidade JPEG 98 ao converter PNG/WebP e imagens coladas; arquivos JPEG originais já são enviados sem recomprimir.",
         |ui, app| {
             gb_switch(
                 ui,

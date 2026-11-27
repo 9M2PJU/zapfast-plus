@@ -839,12 +839,11 @@ fn device_props_override(android_pairing: bool) -> DevicePropsOverride {
 /// recorded at registration time (`Platform::ANDROID` for standard WhatsApp,
 /// `Platform::SMB_ANDROID` for WhatsApp Business).
 ///
-/// Starts from [`ClientProfile::web`] so the Noise payload keeps the web-companion
-/// shape expected by `wss://web.whatsapp.com/ws/chat` (`device = "Desktop"`,
-/// `os_version = "0.1.0"`, `WebInfo = WEB_BROWSER`, `passive_login = false`) and
-/// changes only `user_agent_platform`. Using raw `ClientProfile::android("13")`
-/// drops `web_info` and switches `device`/`os_version` to `Smartphone`/`13`, which
-/// causes WhatsApp to drop the pairing stream right after `pair-success`.
+/// Both modes start from [`ClientProfile::web`] (`device = "Desktop"`,
+/// `passive_login = false`). WhatsApp Business (`SMB_ANDROID`) requires
+/// `WebInfo = WEB_BROWSER` (`include_web_info = true`), whereas standard
+/// WhatsApp (`ANDROID`) matches Baileys `Browsers.android("13")` by sending
+/// `os_version = "0.1"` and omitting `web_info` (`include_web_info = false`).
 fn client_profile_for_pairing(
     android_pairing: bool,
     business: bool,
@@ -854,11 +853,14 @@ fn client_profile_for_pairing(
         return None;
     }
     let mut profile = ClientProfile::web();
-    profile.user_agent_platform = if business {
-        wa::client_payload::user_agent::Platform::SMB_ANDROID
+    if business {
+        profile.user_agent_platform = wa::client_payload::user_agent::Platform::SMB_ANDROID;
+        profile.include_web_info = true;
     } else {
-        wa::client_payload::user_agent::Platform::ANDROID
-    };
+        profile.user_agent_platform = wa::client_payload::user_agent::Platform::ANDROID;
+        profile.os_version = "0.1".to_owned();
+        profile.include_web_info = false;
+    }
     Some(profile)
 }
 
@@ -18712,10 +18714,9 @@ mod tests {
             std_profile.user_agent_platform,
             wa::client_payload::user_agent::Platform::ANDROID
         );
-        assert!(std_profile.include_web_info);
-        assert_eq!(std_profile.web_sub_platform, WebSubPlatform::WEB_BROWSER);
+        assert!(!std_profile.include_web_info);
         assert_eq!(std_profile.device, web_defaults.device);
-        assert_eq!(std_profile.os_version, web_defaults.os_version);
+        assert_eq!(std_profile.os_version, "0.1");
         assert_eq!(std_profile.passive_login, web_defaults.passive_login);
 
         let biz_profile = client_profile_for_pairing(true, true).expect("smb android profile");
@@ -18765,7 +18766,7 @@ mod tests {
             Some(wa::device_props::PlatformType::DESKTOP)
         );
 
-        // 2. Standard Android View-Once registration payload (web-companion shape + Platform::ANDROID)
+        // 2. Standard Android View-Once registration payload (Baileys Browsers.android shape)
         let android_payload = reg_payload(true, false);
         let android_ua = android_payload.user_agent.as_option().expect("user_agent");
         assert_eq!(
@@ -18773,17 +18774,9 @@ mod tests {
             Some(wa::client_payload::user_agent::Platform::ANDROID)
         );
         assert_eq!(android_ua.device.as_deref(), Some("Desktop"));
-        assert_eq!(
-            android_ua.os_version.as_deref(),
-            Some(web_defaults.os_version.as_str())
-        );
-        assert_eq!(
-            android_payload
-                .web_info
-                .as_option()
-                .and_then(|info| info.web_sub_platform),
-            Some(WebSubPlatform::WEB_BROWSER)
-        );
+        assert_eq!(android_ua.os_version.as_deref(), Some("0.1"));
+        assert_eq!(android_ua.os_build_number.as_deref(), Some("0.1"));
+        assert!(android_payload.web_info.is_unset());
         let android_props = decode_props(&android_payload);
         assert_eq!(android_props.os.as_deref(), Some("Android"));
         assert_eq!(

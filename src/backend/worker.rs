@@ -1066,6 +1066,8 @@ pub async fn run(
         emoji_cache: HashMap::new(),
         favorite_fetches: HashSet::new(),
         sticker_pace: Default::default(),
+        gb: crate::gb::GbWorkerConfig::default(),
+        deferred_receipts: HashMap::new(),
         sticker_failed: HashSet::new(),
         sticker_download_failed: HashSet::new(),
         sticker_resume: false,
@@ -1678,6 +1680,10 @@ struct Worker {
     favorite_fetches: HashSet<String>,
     /// Favorites waiting for their turn, and the pause the server asked for.
     sticker_pace: sticker_pace::Pace,
+    /// GB privacy, anti-delete, status, and HD media flags.
+    gb: crate::gb::GbWorkerConfig,
+    /// Unread incoming message ids held back when `read_receipts_on_reply` is active.
+    deferred_receipts: HashMap<ChatId, Vec<(String, String)>>,
     /// Recent stickers whose download failed this session, not asked again.
     sticker_failed: HashSet<String>,
     /// Chat stickers whose picker download failed this session, not asked
@@ -3284,6 +3290,11 @@ impl Worker {
     /// WhatsApp holds back push notifications on the phone while a linked
     /// device is available, as WhatsApp Web does while its tab has focus.
     fn announce_presence(&mut self, online: bool) {
+        let online = if self.gb.freeze_last_seen || self.gb.ghost_mode {
+            false
+        } else {
+            online
+        };
         if self.online_sent == Some(online)
             || self.presence_in_flight
             || !matches!(self.status, LinkStatus::Connected)
@@ -5163,9 +5174,149 @@ impl Worker {
                 .is_some_and(|chat| chat.can_mention_everyone())
     }
 
+    /// Captures incoming `status@broadcast` updates (text, photo, video, revoke)
+    /// for anonymous viewing, anti-delete retention, and one-click saving.
+    fn ingest_status(&mut self, message: &Arc<wa::Message>, info: &MessageInfo) {
+        let base = message.get_base_message();
+        if let Some(protocol) = base.protocol_message.as_option()
+            && protocol.r#type == Some(wa::message::protocol_message::Type::REVOKE)
+            && let Some(target) = protocol.key.as_option().and_then(|key| key.id.clone())
+        {
+            self.emit(Event::StatusRevoked { id: target });
+            return;
+        }
+        let sender = if info.source.is_from_me {
+            self.me()
+        } else {
+            self.canonical(&info.source.sender)
+        };
+        let sender_name = self
+            .name_for(&sender)
+            .or_else(|| (!info.push_name.is_empty()).then(|| info.push_name.to_string()));
+        let timestamp = info.timestamp.timestamp();
+        let id = info.id.to_string();
+
+        if let Some(image) = base.image_message.as_option() {
+            let mime = image.mimetype.clone().or_else(|| Some("image/jpeg".into()));
+            let entry = crate::gb::StatusEntry {
+                id: id.clone(),
+                sender,
+                sender_name,
+                timestamp,
+                kind: crate::gb::StatusKind::Image,
+                text: non_empty(&image.caption),
+                media_path: None,
+                mime: mime.clone(),
+                deleted_by_sender: false,
+                viewed: false,
+            };
+            self.emit(Event::StatusUpdate(entry.clone()));
+            if let Some(client) = self.client.clone() {
+                let downloadable = image.clone();
+                let dir = self.dirs.media_cache_dir().join("statuses");
+                let safe_id: String = id
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect();
+                let ext = extension_for(mime.as_deref().unwrap_or("image/jpeg"), None);
+                let path = dir.join(format!("{safe_id}.{ext}"));
+                let events = self.events.clone();
+                let waker = self.waker.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::fs::create_dir_all(&dir).await;
+                    if let Ok(saved) = fetch_attachment(
+                        &client,
+                        &downloadable,
+                        &dir,
+                        &path,
+                        ATTACHMENT_DOWNLOAD_LIMIT,
+                        false,
+                        None,
+                        None,
+                    )
+                    .await
+                    {
+                        let mut updated = entry;
+                        updated.media_path = Some(saved);
+                        let _ = events.send(Event::StatusUpdate(updated));
+                        waker.wake();
+                    }
+                });
+            }
+            return;
+        }
+        if let Some(video) = base.video_message.as_option() {
+            let mime = video.mimetype.clone().or_else(|| Some("video/mp4".into()));
+            let entry = crate::gb::StatusEntry {
+                id: id.clone(),
+                sender,
+                sender_name,
+                timestamp,
+                kind: crate::gb::StatusKind::Video,
+                text: non_empty(&video.caption),
+                media_path: None,
+                mime: mime.clone(),
+                deleted_by_sender: false,
+                viewed: false,
+            };
+            self.emit(Event::StatusUpdate(entry.clone()));
+            if let Some(client) = self.client.clone() {
+                let downloadable = video.clone();
+                let dir = self.dirs.media_cache_dir().join("statuses");
+                let safe_id: String = id
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect();
+                let ext = extension_for(mime.as_deref().unwrap_or("video/mp4"), None);
+                let path = dir.join(format!("{safe_id}.{ext}"));
+                let events = self.events.clone();
+                let waker = self.waker.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::fs::create_dir_all(&dir).await;
+                    if let Ok(saved) = fetch_attachment(
+                        &client,
+                        &downloadable,
+                        &dir,
+                        &path,
+                        ATTACHMENT_DOWNLOAD_LIMIT,
+                        false,
+                        None,
+                        None,
+                    )
+                    .await
+                    {
+                        let mut updated = entry;
+                        updated.media_path = Some(saved);
+                        let _ = events.send(Event::StatusUpdate(updated));
+                        waker.wake();
+                    }
+                });
+            }
+            return;
+        }
+        if let Some(text) = base.text_content() {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                self.emit(Event::StatusUpdate(crate::gb::StatusEntry {
+                    id,
+                    sender,
+                    sender_name,
+                    timestamp,
+                    kind: crate::gb::StatusKind::Text,
+                    text: Some(trimmed.to_owned()),
+                    media_path: None,
+                    mime: None,
+                    deleted_by_sender: false,
+                    viewed: false,
+                }));
+            }
+        }
+    }
+
     fn ingest(&mut self, message: &Arc<wa::Message>, info: &MessageInfo) {
         self.learn_source(&info.source);
         if info.source.chat.is_status_broadcast() {
+            self.ingest_status(message, info);
             return;
         }
         let Some(chat) = self.message_chat(info) else {
@@ -5281,7 +5432,12 @@ impl Worker {
                     // A late answer to an edit sent from here must not
                     // replace what the phone did since.
                     self.edits.remove(&(chat.clone(), target.clone()));
-                    if let Ok(true) =
+                    if self.gb.anti_delete_messages && !from_me && old.is_some() {
+                        self.emit(Event::MessageRevokeBlocked {
+                            chat: chat.clone(),
+                            id: target.clone(),
+                        });
+                    } else if let Ok(true) =
                         self.archive
                             .set_content(&chat, &target, &Content::Revoked, false)
                     {
@@ -8571,6 +8727,44 @@ impl Worker {
                     }
                 });
             }
+            Command::SetGbConfig(cfg) => {
+                let prev_frozen = self.gb.freeze_last_seen || self.gb.ghost_mode;
+                self.gb = cfg;
+                let now_frozen = self.gb.freeze_last_seen || self.gb.ghost_mode;
+                if now_frozen {
+                    self.announce_presence(false);
+                } else if prev_frozen && self.online_wanted {
+                    self.announce_presence(true);
+                }
+            }
+            Command::FlushDeferredReceipts(chat) => {
+                if !self.gb.ghost_mode
+                    && let Some(ids) = self.deferred_receipts.remove(&chat)
+                {
+                    self.send_read_receipts(chat, ids);
+                }
+            }
+            Command::MarkStatusViewed { id, sender } => {
+                if self.gb.anonymous_status_view || self.gb.ghost_mode {
+                    return;
+                }
+                let Some(client) = self.client.clone() else {
+                    return;
+                };
+                let Ok(status_jid) = "status@broadcast".parse::<Jid>() else {
+                    return;
+                };
+                let sender_jid = sender.parse::<Jid>().ok();
+                tokio::spawn(async move {
+                    let ids = [id.as_str()];
+                    if let Err(error) = client
+                        .mark_as_read(&status_jid, sender_jid.as_ref(), &ids)
+                        .await
+                    {
+                        log::debug!("status read receipt not sent: {error}");
+                    }
+                });
+            }
             Command::GifResults {
                 query,
                 offset,
@@ -10111,6 +10305,18 @@ impl Worker {
                 .unread_incoming(&chat, row.unread)
                 .unwrap_or_default()
         } else {
+            if self.gb.read_receipts_on_reply && !self.gb.ghost_mode && row.unread > 0 {
+                let deferred = self
+                    .archive
+                    .unread_incoming(&chat, row.unread)
+                    .unwrap_or_default();
+                if !deferred.is_empty() {
+                    self.deferred_receipts
+                        .entry(chat.clone())
+                        .or_default()
+                        .extend(deferred);
+                }
+            }
             Vec::new()
         };
         let _ = self.archive.mark_read(&chat);
@@ -11596,6 +11802,7 @@ impl Worker {
                 chat.clone(),
                 name,
             );
+            let jpeg_quality = if self.gb.send_images_hd { 98 } else { 88 };
             tokio::spawn(async move {
                 let outcome = async {
                     let bytes = tokio::fs::read(&path)
@@ -11624,6 +11831,7 @@ impl Worker {
                             file_name.as_deref(),
                             false,
                             Some(&uploading),
+                            jpeg_quality,
                         )
                         .await?
                     };
@@ -11719,12 +11927,13 @@ impl Worker {
             chat.clone(),
             String::new(),
         );
+        let jpeg_quality = if self.gb.send_images_hd { 98 } else { 88 };
         tokio::spawn(async move {
             let outcome = async {
                 let encoded = tokio::task::spawn_blocking(move || {
                     let image = image::RgbaImage::from_raw(width, height, rgba)
                         .ok_or_else(|| "Clipboard image data is invalid".to_owned())?;
-                    encode_jpeg(&image::DynamicImage::ImageRgba8(image), 88)
+                    encode_jpeg(&image::DynamicImage::ImageRgba8(image), jpeg_quality)
                 })
                 .await
                 .map_err(|error| error.to_string())??;
@@ -11735,6 +11944,7 @@ impl Worker {
                     None,
                     false,
                     Some(&uploading),
+                    jpeg_quality,
                 )
                 .await?;
                 if view_once {
@@ -11948,7 +12158,7 @@ impl Worker {
                 .await
                 .map_err(|error| error.to_string())??;
                 let mut prepared =
-                    prepare_media(&client, bytes, "video/mp4", None, true, None).await?;
+                    prepare_media(&client, bytes, "video/mp4", None, true, None, 88).await?;
                 if let Content::Video { media, .. } = &mut prepared.content {
                     media.width = Some(gif.width);
                     media.height = Some(gif.height);
@@ -13672,6 +13882,7 @@ async fn prepare_media(
     file_name: Option<&str>,
     gif: bool,
     uploading: Option<&Uploading>,
+    jpeg_quality: u8,
 ) -> Result<Prepared, String> {
     let is_picture = matches!(
         mime,
@@ -13688,7 +13899,7 @@ async fn prepare_media(
         let jpeg = if mime == "image/jpeg" {
             bytes
         } else {
-            encode_jpeg(&decoded, 88)?
+            encode_jpeg(&decoded, jpeg_quality)?
         };
         let thumbnail = thumbnail_jpeg(&decoded);
         let upload = upload_media(client, jpeg.clone(), MediaType::Image, uploading).await?;
@@ -20448,6 +20659,8 @@ mod receipt_tests {
             emoji_cache: HashMap::new(),
             favorite_fetches: HashSet::new(),
             sticker_pace: Default::default(),
+            gb: crate::gb::GbWorkerConfig::default(),
+            deferred_receipts: HashMap::new(),
             sticker_failed: HashSet::new(),
             sticker_download_failed: HashSet::new(),
             sticker_resume: false,

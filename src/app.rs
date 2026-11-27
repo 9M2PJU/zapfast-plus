@@ -985,6 +985,9 @@ pub struct App {
     announced_offline: bool,
     /// "Connecting" is spoken once per offline episode, not on every retry.
     announced_connecting: bool,
+    /// Runtime state for GBWhatsApp-inspired extensions (statuses, translations,
+    /// reminders, confirmations, drafts, and per-chat wallpaper textures).
+    pub gb: crate::gb::GbRuntimeState,
 }
 
 /// A message that flashes after a jump to it, as WhatsApp does.
@@ -1813,7 +1816,15 @@ impl App {
             announcer: Default::default(),
             announced_offline: false,
             announced_connecting: false,
+            gb: crate::gb::GbRuntimeState {
+                draft_sched_minutes: 15,
+                draft_ar_start_hour: 0,
+                draft_ar_end_hour: 24,
+                ..Default::default()
+            },
         };
+        app.gb.load_statuses(&app.dirs.state.join("statuses.json"));
+        app.sync_gb_to_workers();
         // A hand-edited speed snaps to a supported one, so a speed control
         // always shows the speed that plays.
         app.settings.voice_speed = app.player.set_speed(app.settings.voice_speed);
@@ -2217,22 +2228,34 @@ impl App {
     /// What the conversation shows behind its bubbles, for the chat and the
     /// wallpaper preview alike.
     pub fn wallpaper(&self) -> crate::wallpaper::Look {
-        let mut color = self.settings.wallpaper_background(&self.palette);
+        let override_wp = self
+            .open_chat
+            .as_ref()
+            .and_then(|chat| self.settings.gb.chat_wallpapers.get(chat));
+        let mut color = override_wp
+            .and_then(|wp| wp.color)
+            .map(|c| c.color32(&self.palette))
+            .unwrap_or_else(|| self.settings.wallpaper_background(&self.palette));
         if self.palette.vibrant() {
             color = self.palette.vibrant_chat(color);
         }
+        let image = override_wp
+            .and_then(|wp| wp.image.as_ref())
+            .and_then(|_| self.gb.chat_wallpaper.ready())
+            .or_else(|| {
+                self.account()
+                    .settings
+                    .wallpaper_image
+                    .is_some()
+                    .then(|| self.wallpaper_image.ready())
+                    .flatten()
+            });
         crate::wallpaper::Look {
             color,
             // Messages draws its conversations on a plain background.
             doodles: self.settings.show_wallpaper
                 && self.palette.bubbles != crate::theme::BubbleStyle::Messages,
-            image: self
-                .account()
-                .settings
-                .wallpaper_image
-                .is_some()
-                .then(|| self.wallpaper_image.ready())
-                .flatten(),
+            image,
         }
     }
 
@@ -3461,8 +3484,10 @@ impl App {
         // The Favorites chip keeps the phone's order below the pinned chats.
         let favorites_order = self.favorites_order();
         chats.sort_by(|a, b| {
-            b.pinned.cmp(&a.pinned).then_with(|| {
-                if a.pinned && b.pinned {
+            let a_pinned = a.pinned || self.settings.gb.is_locally_pinned(&a.id);
+            let b_pinned = b.pinned || self.settings.gb.is_locally_pinned(&b.id);
+            b_pinned.cmp(&a_pinned).then_with(|| {
+                if a_pinned && b_pinned {
                     b.pinned_at.cmp(&a.pinned_at).then(a.id.cmp(&b.id))
                 } else if favorites_order {
                     a.favorite_position
@@ -4093,7 +4118,10 @@ impl App {
                         .collect();
                 }
             }
-            Event::Incoming { chat, message } => self.maybe_notify(&chat, &message),
+            Event::Incoming { chat, message } => {
+                self.maybe_notify(&chat, &message);
+                self.maybe_auto_reply(&chat, &message);
+            }
             Event::Picked {
                 chat,
                 paths,
@@ -4296,6 +4324,32 @@ impl App {
                 online,
                 last_seen,
             } => {
+                let was_online = self.gb.known_online.contains(&id);
+                if online {
+                    self.gb.known_online.insert(id.clone());
+                    if !was_online && self.settings.gb.is_watching_online(&id) {
+                        let name = self.display_name(&id);
+                        self.toast(format!("{name} ficou online"));
+                        let waker = self.waker.clone();
+                        let picture = self.avatar(&id).or_else(|| self.cached_avatar(&id));
+                        self.notifications.show(
+                            format!("{name} ficou online"),
+                            "Contato monitorado está online no WhatsApp".into(),
+                            picture,
+                            self.settings.message_sound.clone(),
+                            crate::notify::NotificationTarget {
+                                account: self.account().id.clone(),
+                                chat: id.clone(),
+                                message: None,
+                            },
+                            std::sync::Arc::clone(&self.notification_opens),
+                            move || waker.wake(),
+                            false,
+                        );
+                    }
+                } else {
+                    self.gb.known_online.remove(&id);
+                }
                 self.presence.insert(id, Presence { online, last_seen });
             }
             Event::Avatar { id, full, path } => {
@@ -4940,6 +4994,21 @@ impl App {
                     self.timer_saving.insert(chat);
                 } else {
                     self.timer_saving.remove(&chat);
+                }
+            }
+            Event::MessageRevokeBlocked { chat, id } => {
+                self.gb.revoked_preserved.insert((chat, id));
+            }
+            Event::StatusUpdate(entry) => {
+                self.gb.upsert_status(entry);
+                let path = self.dirs.state.join("statuses.json");
+                self.gb.save_statuses(&path);
+            }
+            Event::StatusRevoked { id } => {
+                let anti = self.settings.gb.anti_delete_status;
+                if self.gb.handle_status_revoke(&id, anti) {
+                    let path = self.dirs.state.join("statuses.json");
+                    self.gb.save_statuses(&path);
                 }
             }
             Event::Error(message) => {
@@ -6157,10 +6226,16 @@ impl App {
             known.marked_unread = false;
             known.unread_mention = None;
         }
+        let send_receipts = self.account().settings.send_read_receipts
+            && !self.settings.gb.ghost_mode
+            && !self.settings.gb.read_receipts_on_reply;
+        if self.settings.gb.read_receipts_on_reply && !self.settings.gb.ghost_mode {
+            self.gb.pending_read_receipts.insert(chat.to_owned());
+        }
         // Clear local unread state regardless of receipt settings.
         self.backend.send(Command::MarkRead {
             chat: chat.to_owned(),
-            receipts: self.account().settings.send_read_receipts,
+            receipts: send_receipts,
         });
     }
 
@@ -6554,6 +6629,7 @@ impl App {
         self.last_keystroke = Some(Instant::now());
         if !self.composing
             && self.account().settings.send_typing
+            && !self.settings.gb.ghost_mode
             && let Some(chat) = self.open_chat.clone()
         {
             self.composing = true;
@@ -6666,10 +6742,13 @@ impl App {
         text: String,
         quoting: Option<crate::model::ReplyTarget>,
     ) {
+        let text = crate::gb::expand_quick_reply(&text, &self.settings.gb.quick_replies, true)
+            .unwrap_or(text);
         let text = text.trim().to_owned();
         if text.is_empty() {
             return;
         }
+        self.flush_deferred_receipts(&chat);
         if self.picker == Some(PickerTab::Emoji) {
             self.picker = None;
         }
@@ -6987,6 +7066,7 @@ impl App {
     fn tick(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         self.tick_call(ctx);
+        self.tick_gb(ctx);
         if self.composing
             && let Some(last) = self.last_keystroke
             && now.duration_since(last) > COMPOSING_TIMEOUT
@@ -7369,6 +7449,25 @@ impl App {
                 _ => {}
             }
             return;
+        }
+        if self.settings.gb.confirm_before_call {
+            match &action {
+                Action::StartCall(chat) => {
+                    self.dialog = Some(Dialog::GbConfirmCall {
+                        chat: chat.clone(),
+                        video: false,
+                    });
+                    return;
+                }
+                Action::StartVideoCall(chat) => {
+                    self.dialog = Some(Dialog::GbConfirmCall {
+                        chat: chat.clone(),
+                        video: true,
+                    });
+                    return;
+                }
+                _ => {}
+            }
         }
         let Some(action) = self.apply_call_action(action, ctx) else {
             return;
@@ -8598,6 +8697,306 @@ impl App {
                 self.pending_view_once = false;
                 self.forget_unstaged_pictures();
             }
+            Action::GbSyncSettings => {
+                self.mark_settings_dirty();
+                self.sync_gb_to_workers();
+            }
+            Action::GbToggleGhostMode => {
+                self.settings.gb.ghost_mode = !self.settings.gb.ghost_mode;
+                self.mark_settings_dirty();
+                self.sync_gb_to_workers();
+                let msg = if self.settings.gb.ghost_mode {
+                    "Modo fantasma ativado"
+                } else {
+                    "Modo fantasma desativado"
+                };
+                self.toast(msg);
+            }
+            Action::GbTogglePrivacyBlur => {
+                self.settings.gb.privacy_blur_mode = !self.settings.gb.privacy_blur_mode;
+                self.mark_settings_dirty();
+                let msg = if self.settings.gb.privacy_blur_mode {
+                    "Modo privacidade de tela ativado"
+                } else {
+                    "Modo privacidade de tela desativado"
+                };
+                self.toast(msg);
+            }
+            Action::GbSendToNumber { phone, message } => {
+                if let Some(jid) = crate::gb::normalize_phone_jid(&phone) {
+                    self.page = Page::Chats;
+                    self.open_chat(jid.clone());
+                    let trimmed = message.trim();
+                    if !trimmed.is_empty() {
+                        self.send_text(jid, trimmed.to_owned(), None);
+                    }
+                    self.toast("Conversa aberta pelo número");
+                } else {
+                    self.toast_error("Número inválido. Inclua DDI + DDD + número (ex.: 5511999998888).");
+                }
+            }
+            Action::GbTranslateMessage {
+                chat,
+                message_id,
+                text,
+            } => {
+                let target_lang = self.settings.gb.translator_target_lang.clone();
+                let key = (chat.clone(), message_id.clone());
+                self.gb
+                    .translations
+                    .insert(key, crate::gb::TranslationState::Loading);
+                let tx = self.gb.ensure_translation_channel();
+                let waker = self.waker.clone();
+                std::thread::spawn(move || {
+                    let result = crate::gb::translate_text_sync(&text, &target_lang);
+                    let _ = tx.send(crate::gb::TranslationResult {
+                        chat,
+                        message_id,
+                        result,
+                    });
+                    waker.wake();
+                });
+            }
+            Action::GbAddReminder {
+                chat,
+                message_id,
+                preview,
+                delay_secs,
+            } => {
+                let id = self.settings.gb.next_id();
+                let chat_label = self
+                    .chat(&chat)
+                    .map(|c| self.chat_title(c))
+                    .unwrap_or_else(|| self.display_name(&chat));
+                let remind_at = crate::util::now().saturating_add(delay_secs.max(60));
+                self.settings.gb.reminders.push(crate::gb::MessageReminder {
+                    id,
+                    chat,
+                    chat_label,
+                    message_id,
+                    preview: preview.chars().take(120).collect(),
+                    remind_at,
+                });
+                self.mark_settings_dirty();
+                self.toast(format!(
+                    "Lembrete definido para {}",
+                    crate::gb::format_local_short(remind_at)
+                ));
+            }
+            Action::GbDismissReminder(id) => {
+                self.gb.active_reminders.retain(|r| r.id != id);
+                self.settings.gb.reminders.retain(|r| r.id != id);
+                self.mark_settings_dirty();
+            }
+            Action::GbExportSticker { path, as_png } => {
+                let dest_dir =
+                    crate::gb::resolve_downloads_dir(self.settings.download_folder.as_deref());
+                match crate::gb::export_sticker_file(&path, &dest_dir, as_png) {
+                    Ok(saved) => self.toast(format!("Figurinha salva em {}", saved.display())),
+                    Err(err) => self.toast_error(err),
+                }
+            }
+            Action::GbDownloadAllChatMedia(chat) => {
+                let label = self
+                    .chat(&chat)
+                    .map(|c| self.chat_title(c))
+                    .unwrap_or_else(|| chat.clone());
+                let messages = self
+                    .conversations
+                    .get(&chat)
+                    .map(|c| c.messages.clone())
+                    .unwrap_or_default();
+                let dest_dir =
+                    crate::gb::resolve_downloads_dir(self.settings.download_folder.as_deref());
+                match crate::gb::export_chat_media(&label, &messages, &dest_dir) {
+                    Ok((copied, missing, folder)) => {
+                        let queued = missing.len();
+                        for msg_id in missing {
+                            self.backend.send(Command::Download {
+                                manual: true,
+                                card: None,
+                                chat: chat.clone(),
+                                message: msg_id,
+                            });
+                        }
+                        if queued > 0 {
+                            self.toast(format!(
+                                "{copied} mídia(s) salva(s) em {}; baixando mais {queued} pendente(s)",
+                                folder.display()
+                            ));
+                        } else {
+                            self.toast(format!(
+                                "{copied} mídia(s) exportada(s) para {}",
+                                folder.display()
+                            ));
+                        }
+                    }
+                    Err(err) => self.toast_error(err),
+                }
+            }
+            Action::GbSaveStatus(status_id) => {
+                if let Some(entry) = self.gb.statuses.iter().find(|s| s.id == status_id).cloned() {
+                    let dest_dir =
+                        crate::gb::resolve_downloads_dir(self.settings.download_folder.as_deref());
+                    match crate::gb::save_status_media(&entry, &dest_dir) {
+                        Ok(saved) => self.toast(format!("Status salvo em {}", saved.display())),
+                        Err(err) => self.toast_error(err),
+                    }
+                }
+            }
+            Action::GbMarkStatusViewed(status_id) => {
+                if let Some(entry) = self.gb.statuses.iter_mut().find(|s| s.id == status_id) {
+                    let first_view = !entry.viewed;
+                    entry.viewed = true;
+                    let sender = entry.sender.clone();
+                    let id = entry.id.clone();
+                    let path = self.dirs.state.join("statuses.json");
+                    self.gb.save_statuses(&path);
+                    if first_view
+                        && !self.settings.gb.anonymous_status_view
+                        && !self.settings.gb.ghost_mode
+                    {
+                        self.backend
+                            .send(Command::MarkStatusViewed { id, sender });
+                    }
+                }
+            }
+            Action::GbToggleWatchOnline(chat) => {
+                let watching = self.settings.gb.toggle_watch_online(&chat);
+                self.mark_settings_dirty();
+                let name = self.display_name(&chat);
+                if watching {
+                    self.toast(format!("Você será avisado quando {name} ficar online"));
+                } else {
+                    self.toast(format!("Alerta de online removido para {name}"));
+                }
+            }
+            Action::GbSetChatWallpaper { chat, color, image } => {
+                if color.is_none() && image.is_none() {
+                    self.settings.gb.chat_wallpapers.remove(&chat);
+                    self.toast("Papel de parede da conversa restaurado para o padrão");
+                } else {
+                    self.settings.gb.chat_wallpapers.insert(
+                        chat,
+                        crate::gb::ChatWallpaper { color, image },
+                    );
+                    self.toast("Papel de parede desta conversa atualizado");
+                }
+                self.mark_settings_dirty();
+            }
+            Action::GbPickChatWallpaperImage(chat) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                    .pick_file()
+                {
+                    let entry = self
+                        .settings
+                        .gb
+                        .chat_wallpapers
+                        .entry(chat)
+                        .or_insert(crate::gb::ChatWallpaper {
+                            color: None,
+                            image: None,
+                        });
+                    entry.image = Some(path);
+                    self.mark_settings_dirty();
+                    self.toast("Imagem de papel de parede aplicada nesta conversa");
+                }
+            }
+            Action::GbSendConfirmedSticker => {
+                self.dialog = None;
+                if let (Some(chat), Some(path)) = (
+                    self.open_chat.clone(),
+                    self.gb.pending_sticker_confirm.take(),
+                ) {
+                    self.flush_deferred_receipts(&chat);
+                    let quoting = self.reply_to.take();
+                    self.backend.send(Command::SendSticker {
+                        chat,
+                        path,
+                        quoting,
+                    });
+                    self.follow_outgoing();
+                    self.refocus_composer(ctx);
+                }
+            }
+            Action::GbSendConfirmedVoice => {
+                self.dialog = None;
+                if let Some((chat, samples)) = self.gb.pending_voice_confirm.take() {
+                    self.flush_deferred_receipts(&chat);
+                    let quoting = self.reply_to.take();
+                    self.backend.send(Command::SendVoice {
+                        chat,
+                        samples,
+                        quoting,
+                    });
+                    self.follow_sent_chat();
+                }
+            }
+            Action::GbStartConfirmedCall { chat, video } => {
+                self.dialog = None;
+                let call_action = if video {
+                    Action::StartVideoCall(chat)
+                } else {
+                    Action::StartCall(chat)
+                };
+                let _ = self.apply_call_action(call_action, ctx);
+            }
+            Action::GbSendBroadcast => {
+                let text = self.gb.draft_broadcast_text.trim().to_owned();
+                let targets: Vec<ChatId> = self.gb.draft_broadcast_targets.iter().cloned().collect();
+                if text.is_empty() || targets.is_empty() {
+                    self.toast_error("Escolha ao menos uma conversa e digite a mensagem.");
+                } else {
+                    let count = targets.len();
+                    for target in targets {
+                        self.backend.send(Command::SendText {
+                            chat: target,
+                            text: text.clone(),
+                            quoting: None,
+                            mentions: Vec::new(),
+                            preview: None,
+                        });
+                    }
+                    self.gb.draft_broadcast_text.clear();
+                    self.gb.draft_broadcast_targets.clear();
+                    self.dialog = None;
+                    self.toast(format!("Mensagem enviada para {count} conversa(s)"));
+                }
+            }
+            Action::GbAddScheduled {
+                chat,
+                text,
+                delay_secs,
+            } => {
+                let trimmed = text.trim().to_owned();
+                if trimmed.is_empty() {
+                    self.toast_error("Digite a mensagem para agendar.");
+                } else {
+                    let id = self.settings.gb.next_id();
+                    let chat_label = self
+                        .chat(&chat)
+                        .map(|c| self.chat_title(c))
+                        .unwrap_or_else(|| self.display_name(&chat));
+                    let send_at = crate::util::now().saturating_add(delay_secs.max(30));
+                    self.settings
+                        .gb
+                        .scheduled_messages
+                        .push(crate::gb::ScheduledMessage {
+                            id,
+                            chat,
+                            chat_label,
+                            text: trimmed,
+                            send_at,
+                        });
+                    self.mark_settings_dirty();
+                    self.dialog = None;
+                    self.toast(format!(
+                        "Mensagem agendada para {}",
+                        crate::gb::format_local_short(send_at)
+                    ));
+                }
+            }
             Action::PlayVoice { message, path } => self.play_voice(message, path),
             Action::PlayVideo { message, path } => self.play_video(message, path),
             Action::PlayVideoWhenDownloaded(message) => {
@@ -8934,7 +9333,13 @@ impl App {
                 });
             }
             Action::SendSticker(path) => {
+                if self.settings.gb.confirm_before_send_sticker {
+                    self.gb.pending_sticker_confirm = Some(path);
+                    self.dialog = Some(Dialog::GbConfirmSticker);
+                    return;
+                }
                 if let Some(chat) = self.open_chat.clone() {
+                    self.flush_deferred_receipts(&chat);
                     let quoting = self.reply_to.take();
                     self.backend.send(Command::SendSticker {
                         chat,
@@ -9060,7 +9465,22 @@ impl App {
             // `Event::ChatCleared`; the chat stays either way.
             Action::ClearChat(chat) => self.backend.send(Command::ClearChat(chat)),
             Action::SetPinned(chat, pinned) => {
+                let locally_pinned = self.settings.gb.is_locally_pinned(&chat);
+                if !pinned && locally_pinned {
+                    self.settings.gb.toggle_local_pin(&chat);
+                    self.mark_settings_dirty();
+                    self.toast("Conversa desafixada localmente");
+                    if !self.chat(&chat).is_some_and(|c| c.pinned) {
+                        return;
+                    }
+                }
                 if pinned && self.pinned_count() >= self.pin_limit {
+                    if self.settings.gb.unlimited_local_pins {
+                        self.settings.gb.toggle_local_pin(&chat);
+                        self.mark_settings_dirty();
+                        self.toast("Conversa fixada localmente (além do limite de 3 do WhatsApp)");
+                        return;
+                    }
                     self.toast(format!("You can only pin {} chats", self.pin_limit));
                     return;
                 }
@@ -11381,6 +11801,12 @@ impl App {
                     );
                     return;
                 }
+                if self.settings.gb.confirm_before_send_voice {
+                    self.gb.pending_voice_confirm = Some((chat, samples));
+                    self.dialog = Some(Dialog::GbConfirmVoice);
+                    return;
+                }
+                self.flush_deferred_receipts(&chat);
                 let quoting = self.reply_to.take();
                 self.backend.send(Command::SendVoice {
                     chat,
@@ -12328,6 +12754,150 @@ fn notification_sound(
     }
 }
 
+impl App {
+    /// Pushes current GB privacy/media/status settings to all account workers.
+    pub fn sync_gb_to_workers(&self) {
+        let cfg = self.settings.gb.worker_config();
+        self.backend.send(Command::SetGbConfig(cfg));
+        for account in &self.accounts {
+            account.backend.send(Command::SetGbConfig(cfg));
+        }
+    }
+
+    /// Sends deferred read receipts for `chat` once the user replies.
+    pub fn flush_deferred_receipts(&mut self, chat: &str) {
+        if self.gb.pending_read_receipts.remove(chat) && !self.settings.gb.ghost_mode {
+            self.backend
+                .send(Command::FlushDeferredReceipts(chat.to_owned()));
+        }
+    }
+
+    /// Evaluates auto-reply rules against a newly arrived live message.
+    fn maybe_auto_reply(&mut self, chat_id: &str, message: &Message) {
+        if !self.settings.gb.auto_reply_enabled || message.from_me {
+            return;
+        }
+        let now = crate::util::now();
+        // Never auto-reply to historical/backfill messages older than 90s.
+        if now.saturating_sub(message.timestamp) > 90 {
+            return;
+        }
+        let text = match &message.content {
+            Content::Text { text, .. } => text.as_str(),
+            _ => return,
+        };
+        let is_group = self.chat(chat_id).is_some_and(Chat::is_group);
+        let hour = crate::gb::current_local_hour();
+        let Some(rule) =
+            crate::gb::match_auto_reply(&self.settings.gb.auto_reply_rules, text, is_group, hour)
+        else {
+            return;
+        };
+        if let Some(&last) = self.gb.auto_reply_cooldowns.get(chat_id)
+            && now.saturating_sub(last) < crate::gb::AUTO_REPLY_COOLDOWN_SECS
+        {
+            return;
+        }
+        let reply = rule.reply.clone();
+        self.gb.auto_reply_cooldowns.insert(chat_id.to_owned(), now);
+        self.backend.send(Command::SendText {
+            chat: chat_id.to_owned(),
+            text: reply,
+            quoting: None,
+            mentions: Vec::new(),
+            preview: None,
+        });
+    }
+
+    /// Polls translations, per-chat wallpaper decoding, scheduled sends, and reminders.
+    fn tick_gb(&mut self, ctx: &egui::Context) {
+        if self.gb.poll_translations() {
+            ctx.request_repaint();
+        }
+        let wanted_wp = self
+            .open_chat
+            .as_ref()
+            .and_then(|chat| self.settings.gb.chat_wallpapers.get(chat))
+            .and_then(|wp| wp.image.as_deref());
+        self.gb.chat_wallpaper.sync(wanted_wp, &self.waker);
+
+        let now = crate::util::now();
+        if now == self.gb.last_tick_sec {
+            return;
+        }
+        self.gb.last_tick_sec = now;
+
+        // 1. Dispatch due scheduled messages when connected.
+        if !self.settings.gb.scheduled_messages.is_empty() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+            if self.is_connected() {
+                let mut due = Vec::new();
+                self.settings.gb.scheduled_messages.retain(|item| {
+                    if item.send_at <= now {
+                        due.push(item.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !due.is_empty() {
+                    self.mark_settings_dirty();
+                    for item in due {
+                        self.backend.send(Command::SendText {
+                            chat: item.chat.clone(),
+                            text: item.text.clone(),
+                            quoting: None,
+                            mentions: Vec::new(),
+                            preview: None,
+                        });
+                        self.toast(format!("Mensagem agendada enviada para {}", item.chat_label));
+                    }
+                }
+            }
+        }
+
+        // 2. Fire due message reminders.
+        if !self.settings.gb.reminders.is_empty() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+            let mut fired = Vec::new();
+            self.settings.gb.reminders.retain(|rem| {
+                if rem.remind_at <= now {
+                    fired.push(rem.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if !fired.is_empty() {
+                self.mark_settings_dirty();
+                for rem in fired {
+                    let waker = self.waker.clone();
+                    let picture = self
+                        .avatar(&rem.chat)
+                        .or_else(|| self.cached_avatar(&rem.chat));
+                    let account_id = self.account().id.clone();
+                    let sound = self.settings.mention_sound.clone();
+                    self.notifications.show(
+                        format!("Lembrete: {}", rem.chat_label),
+                        rem.preview.clone(),
+                        picture,
+                        sound,
+                        crate::notify::NotificationTarget {
+                            account: account_id,
+                            chat: rem.chat.clone(),
+                            message: Some(rem.message_id.clone()),
+                        },
+                        std::sync::Arc::clone(&self.notification_opens),
+                        move || waker.wake(),
+                        false,
+                    );
+                    self.gb.active_reminders.push(rem);
+                }
+            }
+        }
+    }
+}
+
 /// What may still happen while the app lock is on: the lock screen's own
 /// actions, the window and the tray, and settings results that show
 /// nothing. Everything else would show or change what the lock hides.
@@ -12346,6 +12916,7 @@ fn allowed_while_locked(action: &Action) -> bool {
             | Action::ZoomBy(_)
             | Action::ResetZoom
             | Action::SettingsChanged
+            | Action::GbSyncSettings
             | Action::SetChatSound { .. }
             | Action::SetNotificationSound { .. }
             | Action::SetDownloadFolder(_)

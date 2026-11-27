@@ -1196,6 +1196,15 @@ pub enum Command {
         prepared: Box<crate::updates::Prepared>,
         arguments: Vec<String>,
     },
+    /// Updates GB privacy/media/status flags inside the worker.
+    SetGbConfig(crate::gb::GbWorkerConfig),
+    /// Flushes deferred read receipts for a chat after the user replies.
+    FlushDeferredReceipts(ChatId),
+    /// Marks a captured status update as viewed on WhatsApp (skipped when anonymous).
+    MarkStatusViewed {
+        id: String,
+        sender: String,
+    },
 }
 
 #[derive(Debug)]
@@ -1632,6 +1641,17 @@ pub enum Event {
     TimerSaving {
         chat: ChatId,
         saving: bool,
+    },
+    /// Sender attempted to revoke a message while anti-delete was active.
+    MessageRevokeBlocked {
+        chat: ChatId,
+        id: String,
+    },
+    /// A captured `status@broadcast` entry (or updated local media path for one).
+    StatusUpdate(crate::gb::StatusEntry),
+    /// A sender revoked a previously broadcast status update.
+    StatusRevoked {
+        id: String,
     },
 }
 

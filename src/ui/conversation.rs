@@ -111,6 +111,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     let header = header(app, ui, &chat);
     super::banner(app, ui);
+    super::gb::reminder_banner(app, ui);
     super::voice_bar::show(app, ui);
     pin_banner(app, ui, &chat);
     let review = attachment_review(app, ui, &chat);
@@ -834,6 +835,49 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                             {
                                 app.actions.push(Action::CopyText(format!("+{phone}")));
                             }
+                            widgets::menu_separator(ui, &palette);
+                            if widgets::menu_item(
+                                ui,
+                                &palette,
+                                Some(Icon::Clock),
+                                "Agendar mensagem…",
+                            ) {
+                                app.actions.push(Action::ShowDialog(Dialog::GbScheduleMessage(
+                                    chat.id.clone(),
+                                )));
+                            }
+                            if !chat.is_group() && !chat.is_channel() {
+                                let watched = app.settings.gb.is_watching_online(&chat.id);
+                                let lbl = if watched {
+                                    "Parar alerta de online"
+                                } else {
+                                    "Avisar quando ficar online"
+                                };
+                                if widgets::menu_item(ui, &palette, Some(Icon::Bell), lbl) {
+                                    app.actions
+                                        .push(Action::GbToggleWatchOnline(chat.id.clone()));
+                                }
+                            }
+                            if widgets::menu_item(
+                                ui,
+                                &palette,
+                                Some(Icon::Image),
+                                "Papel de parede desta conversa…",
+                            ) {
+                                app.actions.push(Action::ShowDialog(Dialog::GbChatWallpaper(
+                                    chat.id.clone(),
+                                )));
+                            }
+                            if widgets::menu_item(
+                                ui,
+                                &palette,
+                                Some(Icon::Download),
+                                "Baixar todas as mídias",
+                            ) {
+                                app.actions
+                                    .push(Action::GbDownloadAllChatMedia(chat.id.clone()));
+                            }
+                            widgets::menu_separator(ui, &palette);
                             if widgets::menu_item(ui, &palette, Some(Icon::X), close_label.as_ref())
                             {
                                 app.actions.push(Action::CloseChat);
@@ -843,7 +887,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                     // in the group; a channel, a broadcast list and the chat
                     // with ourselves have no call button. While this chat has
                     // the call, the button ends it.
-                    if call_buttons > 0.0 {
+                    if call_buttons > 0.0 && (!app.settings.gb.hide_call_buttons || call_here) {
                         let (call_tooltip, call_icon, call_fill, call) = if call_here {
                             (
                                 crate::i18n::gettext(app.locale, "Hang up").into_owned(),
@@ -1978,6 +2022,19 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                                     }
                                 }
                                 if response.changed() {
+                                    if let Some(expanded) = crate::gb::expand_quick_reply(
+                                        &app.composer,
+                                        &app.settings.gb.quick_replies,
+                                        false,
+                                    ) {
+                                        app.composer = expanded;
+                                        let end = app.composer.chars().count();
+                                        let range = egui::text::CCursorRange::one(
+                                            egui::text::CCursor::new(end),
+                                        );
+                                        output.state.cursor.set_char_range(Some(range));
+                                        egui::TextEdit::store_state(ui.ctx(), id, output.state.clone());
+                                    }
                                     app.actions.push(Action::Composing {
                                         chat: chat.id.clone(),
                                         composing: true,
@@ -2678,6 +2735,14 @@ struct View<'a> {
     copy_rows: Option<&'a std::sync::Mutex<Vec<crate::transcript::Row>>>,
     /// How far this chat's downloading attachments have got, by message.
     download_progress: Option<&'a HashMap<String, u8>>,
+    gb_bubble_radius: f32,
+    gb_font_scale: f32,
+    gb_monospace: bool,
+    gb_translator_enabled: bool,
+    gb_cycle_all_speeds: bool,
+    gb_blur_messages: bool,
+    gb_revoked_preserved: Option<&'a HashSet<(ChatId, String)>>,
+    gb_translations: Option<&'a HashMap<(ChatId, String), crate::gb::TranslationState>>,
 }
 
 /// How far `message`'s attachment download has got, once the worker has said.
@@ -3142,6 +3207,14 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         copy_rows: (!app.selection.as_ref().is_some_and(|(id, _)| *id == chat.id))
             .then_some(app.copy_rows.as_ref()),
         download_progress: app.download_progress.get(&chat.id),
+        gb_bubble_radius: app.settings.gb.bubble_corner_radius,
+        gb_font_scale: app.settings.gb.message_font_scale.clamp(0.8, 1.5),
+        gb_monospace: app.settings.gb.monospace_messages,
+        gb_translator_enabled: app.settings.gb.translator_enabled,
+        gb_cycle_all_speeds: app.settings.gb.cycle_all_voice_speeds,
+        gb_blur_messages: app.settings.gb.privacy_blur_mode && app.settings.gb.privacy_blur_messages,
+        gb_revoked_preserved: Some(&app.gb.revoked_preserved),
+        gb_translations: Some(&app.gb.translations),
     };
     let mut actions = Vec::new();
     let mut anchored = false;
@@ -5718,11 +5791,49 @@ fn bubble_frame(
                     data.insert_temp(bubble_id.with("forwarded"), painted);
                 });
             }
+            if view
+                .gb_revoked_preserved
+                .is_some_and(|set| set.contains(&(view.chat.id.clone(), message.id.clone())))
+            {
+                theme::text(
+                    ui,
+                    "Apagada pelo remetente (preservada)",
+                    theme::medium(11.0),
+                    palette.danger,
+                );
+            }
+            if let Some(tr) = view
+                .gb_translations
+                .and_then(|map| map.get(&(view.chat.id.clone(), message.id.clone())))
+            {
+                ui.add_space(2.0);
+                Frame::new()
+                    .fill(palette.surface.gamma_multiply(0.55))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| match tr {
+                        crate::gb::TranslationState::Loading => {
+                            theme::text(ui, "Traduzindo…", theme::regular(12.0), palette.secondary);
+                        }
+                        crate::gb::TranslationState::Ready(translated) => {
+                            theme::text(ui, "Tradução", theme::semibold(11.0), palette.accent);
+                            theme::text(
+                                ui,
+                                translated,
+                                theme::regular(BODY_SIZE * view.gb_font_scale),
+                                palette.text,
+                            );
+                        }
+                        crate::gb::TranslationState::Failed(err) => {
+                            theme::text(ui, err, theme::regular(11.5), palette.danger);
+                        }
+                    });
+            }
         });
     if fill != Color32::TRANSPARENT && ui.is_rect_visible(inner.response.rect) {
         ui.painter().set(
             backdrop,
-            widgets::bubble_shape(
+            widgets::bubble_shape_with_radius(
                 &palette,
                 inner.response.rect,
                 fill,
@@ -5730,8 +5841,37 @@ fn bubble_frame(
                 ui.ctx().pixels_per_point(),
                 // The transcript's viewport: own balloons shade down it.
                 ui.clip_rect().y_range(),
+                view.gb_bubble_radius,
             ),
         );
+    }
+    if view.gb_blur_messages && fill != Color32::TRANSPARENT && ui.is_rect_visible(inner.response.rect) {
+        let hovered = ui
+            .ctx()
+            .pointer_hover_pos()
+            .is_some_and(|p| inner.response.rect.contains(p));
+        if !hovered {
+            let r = if view.gb_bubble_radius > 0.0 {
+                view.gb_bubble_radius.round().clamp(2.0, 24.0) as u8
+            } else {
+                10
+            };
+            ui.painter().rect_filled(
+                inner.response.rect,
+                CornerRadius::same(r),
+                fill,
+            );
+            let hint = ui.painter().layout_no_wrap(
+                "••••••••••".to_owned(),
+                theme::regular(13.0),
+                palette.dim,
+            );
+            let pos = pos2(
+                inner.response.rect.center().x - hint.size().x / 2.0,
+                inner.response.rect.center().y - hint.size().y / 2.0,
+            );
+            ui.painter().galley(pos, hint, palette.dim);
+        }
     }
     ui.ctx()
         .data_mut(|data| data.insert_temp(rect_id, inner.response.rect));
@@ -7125,6 +7265,14 @@ pub(crate) fn list_menu(
         starred: marks.starred.then_some(&stars),
         pins: app.pins.get(&message.chat),
         pin_notices: &[],
+        gb_bubble_radius: app.settings.gb.bubble_corner_radius,
+        gb_font_scale: app.settings.gb.message_font_scale.clamp(0.8, 1.5),
+        gb_monospace: app.settings.gb.monospace_messages,
+        gb_translator_enabled: app.settings.gb.translator_enabled,
+        gb_cycle_all_speeds: app.settings.gb.cycle_all_voice_speeds,
+        gb_blur_messages: false,
+        gb_revoked_preserved: Some(&app.gb.revoked_preserved),
+        gb_translations: Some(&app.gb.translations),
     };
     context_menu(ui, &view, message, MenuOrigin::List, actions);
 }
@@ -7498,16 +7646,52 @@ fn context_menu(
         }
         widgets::menu_separator(ui, &palette);
     }
-    if let Some(text) = copyable_text(&message.content)
-        && widgets::menu_item(
-            ui,
-            &palette,
-            Some(Icon::Copy),
-            &crate::i18n::gettext(view.locale, "Copy text"),
-        )
-    {
+    if let Some(text) = copyable_text(&message.content) {
         let mentions = mentions_of(view, message);
-        actions.push(Action::CopyText(markup::plain(&text, &mentions)));
+        let plain = markup::plain(&text, &mentions);
+        let is_caption = matches!(
+            message.content,
+            Content::Image { .. } | Content::Video { .. } | Content::Document { .. }
+        );
+        let copy_label = if is_caption {
+            std::borrow::Cow::Borrowed("Copiar legenda")
+        } else {
+            crate::i18n::gettext(view.locale, "Copy text")
+        };
+        if widgets::menu_item(ui, &palette, Some(Icon::Copy), copy_label.as_ref()) {
+            actions.push(Action::CopyText(plain.clone()));
+        }
+        if widgets::menu_item(ui, &palette, Some(Icon::FileText), "Copiar trecho…") {
+            actions.push(Action::ShowDialog(Dialog::GbSelectText(plain.clone())));
+        }
+        if view.gb_translator_enabled
+            && !plain.trim().is_empty()
+            && widgets::menu_item(ui, &palette, Some(Icon::Info), "Traduzir mensagem")
+        {
+            actions.push(Action::GbTranslateMessage {
+                chat: chat.clone(),
+                message_id: message.id.clone(),
+                text: plain,
+            });
+        }
+    }
+    if !matches!(message.content, Content::Revoked) {
+        let preview = copyable_text(&message.content)
+            .unwrap_or_else(|| message.content.summary());
+        for (label, secs) in [
+            ("Lembrar em 15 min", 15 * 60),
+            ("Lembrar em 1 hora", 60 * 60),
+            ("Lembrar amanhã", 24 * 60 * 60),
+        ] {
+            if widgets::menu_item(ui, &palette, Some(Icon::Clock), label) {
+                actions.push(Action::GbAddReminder {
+                    chat: chat.clone(),
+                    message_id: message.id.clone(),
+                    preview: preview.clone(),
+                    delay_secs: secs,
+                });
+            }
+        }
     }
     let age = view.now - message.timestamp;
     let can_edit = message.from_me
@@ -7560,14 +7744,27 @@ fn context_menu(
     if let Content::Sticker { media, .. } = &message.content
         && let Some(path) = &media.path
         && path.extension().is_none_or(|extension| extension != "was")
-        && widgets::menu_item(
+    {
+        if widgets::menu_item(
             ui,
             &palette,
             Some(Icon::Star),
             &crate::i18n::gettext(view.locale, "Add to favorites"),
-        )
-    {
-        actions.push(Action::SaveSticker(path.clone()));
+        ) {
+            actions.push(Action::SaveSticker(path.clone()));
+        }
+        if widgets::menu_item(ui, &palette, Some(Icon::Download), "Salvar figurinha (PNG)") {
+            actions.push(Action::GbExportSticker {
+                path: path.clone(),
+                as_png: true,
+            });
+        }
+        if widgets::menu_item(ui, &palette, Some(Icon::Download), "Salvar figurinha (WebP)") {
+            actions.push(Action::GbExportSticker {
+                path: path.clone(),
+                as_png: false,
+            });
+        }
     }
     if let Some(media) = message.content.media() {
         match &media.path {
@@ -9650,13 +9847,20 @@ fn rich_body(
     let palette = view.palette;
     let mentions = mentions_of(view, message);
     let style = markup::Style {
-        size: BODY_SIZE,
+        size: BODY_SIZE * view.gb_font_scale,
         color: palette.text,
         secondary: palette.secondary,
         link: palette.link,
         mention: palette.accent,
     };
-    let laid = markup::layout(ui, text, &mentions, &style, width);
+    let mono_owned;
+    let body_text = if view.gb_monospace && !text.contains("```") {
+        mono_owned = format!("```\n{text}\n```");
+        mono_owned.as_str()
+    } else {
+        text
+    };
+    let laid = markup::layout(ui, body_text, &mentions, &style, width);
     let rtl = crate::bidi::message_rtl(text);
     let last_row = laid.galley.rows.last().map_or(0.0, |row| row.row.size.x);
     // Right-aligned text ends at the block's edge. Like official WhatsApp,
@@ -11534,7 +11738,7 @@ fn voice_player(
                 if response.clicked() {
                     actions.push(speed_action(
                         view.chat,
-                        crate::audio::next_cycled_speed(speed),
+                        crate::audio::next_speed(speed, view.gb_cycle_all_speeds),
                     ));
                 }
                 response.on_hover_text(if preparing {
@@ -12858,6 +13062,14 @@ mod tests {
             starred: None,
             pins: None,
             pin_notices: &[],
+            gb_bubble_radius: 0.0,
+            gb_font_scale: 1.0,
+            gb_monospace: false,
+            gb_translator_enabled: false,
+            gb_cycle_all_speeds: false,
+            gb_blur_messages: false,
+            gb_revoked_preserved: None,
+            gb_translations: None,
         };
         check(&view);
     }

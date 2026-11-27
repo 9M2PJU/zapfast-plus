@@ -192,7 +192,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
         .into_iter()
         .filter(|destination| destination.offered(app))
         .collect();
-        let foot = bottom.len() as f32 * (PLATE + GAP) + GAP + AVATAR + GAP;
+        let foot = (bottom.len() + 3) as f32 * (PLATE + GAP) + GAP + AVATAR + GAP;
         let minimum = 2.0 * CELL
             + foot
             + if hidden {
@@ -236,6 +236,45 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                 }
                 let rest = (ui.available_height() - foot).max(0.0);
                 ui.add_space(rest);
+                // Quick GB controls: Status viewer, Ghost Mode, Privacy Blur.
+                ui.add_space(GAP);
+                ui.vertical_centered(|ui| {
+                    let status_tip = if app.gb.statuses.is_empty() {
+                        "Status capturados".to_owned()
+                    } else {
+                        format!("Status capturados ({})", app.gb.statuses.len())
+                    };
+                    let status_color = if app.gb.statuses.iter().any(|s| !s.viewed) {
+                        palette.accent
+                    } else {
+                        palette.secondary
+                    };
+                    if theme::icon_button(ui, Icon::CircleCheck, 18.0, status_color, palette.text, &status_tip).clicked() {
+                        app.actions.push(Action::ShowDialog(crate::model::Dialog::GbStatuses));
+                    }
+                    ui.add_space(GAP);
+                    let ghost_on = app.settings.gb.ghost_mode;
+                    let ghost_color = if ghost_on { palette.accent } else { palette.secondary };
+                    let ghost_tip = if ghost_on {
+                        "Modo fantasma ativo (clique para desativar)"
+                    } else {
+                        "Ativar Modo fantasma"
+                    };
+                    if theme::icon_button(ui, Icon::ShieldOff, 18.0, ghost_color, palette.text, ghost_tip).clicked() {
+                        app.actions.push(Action::GbToggleGhostMode);
+                    }
+                    ui.add_space(GAP);
+                    let blur_on = app.settings.gb.privacy_blur_mode;
+                    let blur_color = if blur_on { palette.accent } else { palette.secondary };
+                    let blur_tip = if blur_on {
+                        "Modo privacidade ativo (Ctrl+Shift+B)"
+                    } else {
+                        "Ativar Modo privacidade de tela (Ctrl+Shift+B)"
+                    };
+                    if theme::icon_button(ui, Icon::EyeOff, 18.0, blur_color, palette.text, blur_tip).clicked() {
+                        app.actions.push(Action::GbTogglePrivacyBlur);
+                    }
+                });
                 for destination in bottom {
                     ui.add_space(GAP);
                     destination_button(app, ui, &palette, destination, PLATE);

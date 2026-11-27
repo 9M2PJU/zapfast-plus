@@ -30,7 +30,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .frame(frame)
         .backdrop_color(palette.shadow)
         .show(ctx, |ui| {
-            ui.set_width(match dialog {
+            ui.set_width(match &dialog {
                 Dialog::Shortcuts => shortcuts_width(ui.ctx().content_rect().width()),
                 Dialog::About => 380.0,
                 Dialog::ConfirmUnlink => 380.0,
@@ -74,6 +74,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::Labels => 460.0,
                 Dialog::AddGroupMembers(_) => 420.0,
                 Dialog::ConfirmResetInviteLink(_) | Dialog::ConfirmRemoveMember { .. } => 380.0,
+                other => super::gb::dialog_width(other).unwrap_or(420.0),
             });
             ui.spacing_mut().item_spacing.y = 8.0;
             match dialog {
@@ -142,6 +143,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::ConfirmResetInviteLink(chat) => confirm_reset_invite_link(app, ui, &chat),
                 Dialog::ConfirmRemoveMember { chat, member } => {
                     confirm_remove_member(app, ui, &chat, &member)
+                }
+                other => {
+                    let _ = super::gb::show_dialog(app, ui, &other);
                 }
             }
         });

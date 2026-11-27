@@ -2565,6 +2565,25 @@ pub enum Dialog {
         chat: ChatId,
         member: ChatId,
     },
+    /// Status viewer with anonymous mode, anti-delete markers, and 1-click download.
+    GbStatuses,
+    /// Multi-chat bulk send / broadcast dialog.
+    GbBroadcast,
+    /// Schedules a message to be sent later to `chat`.
+    GbScheduleMessage(ChatId),
+    /// Confirms sending a sticker before dispatch.
+    GbConfirmSticker,
+    /// Confirms sending a voice note before dispatch.
+    GbConfirmVoice,
+    /// Confirms starting a voice or video call.
+    GbConfirmCall {
+        chat: ChatId,
+        video: bool,
+    },
+    /// Allows highlighting and copying any substring of a message.
+    GbSelectText(String),
+    /// Sets a custom wallpaper colour or image for a single conversation.
+    GbChatWallpaper(ChatId),
 }
 
 /// One recipient's receipts for one of our group messages.
@@ -3457,6 +3476,70 @@ pub enum Action {
     CancelPictureEdit,
     /// Removes all pending attachments.
     ClearPending,
+    /// Saves settings and forwards GB privacy/media flags to every worker.
+    GbSyncSettings,
+    /// Toggles Ghost Mode (freeze last seen + hide typing/recording + block receipts).
+    GbToggleGhostMode,
+    /// Toggles Privacy Blur Mode (obscure chat list & previews until hovered).
+    GbTogglePrivacyBlur,
+    /// Opens or sends a message directly to an unsaved phone number.
+    GbSendToNumber {
+        phone: String,
+        message: String,
+    },
+    /// Translates a message bubble inline via background HTTP call.
+    GbTranslateMessage {
+        chat: ChatId,
+        message_id: String,
+        text: String,
+    },
+    /// Schedules a local reminder for a message after `delay_secs`.
+    GbAddReminder {
+        chat: ChatId,
+        message_id: String,
+        preview: String,
+        delay_secs: i64,
+    },
+    /// Dismisses a fired reminder banner by id.
+    GbDismissReminder(u64),
+    /// Saves a sticker directly to Downloads as PNG or WebP.
+    GbExportSticker {
+        path: PathBuf,
+        as_png: bool,
+    },
+    /// Downloads/exports all media files in the given chat.
+    GbDownloadAllChatMedia(ChatId),
+    /// Saves a captured status media file directly to Downloads.
+    GbSaveStatus(String),
+    /// Marks a captured status as viewed (sending receipt only if not anonymous).
+    GbMarkStatusViewed(String),
+    /// Toggles desktop notification when a contact comes online.
+    GbToggleWatchOnline(ChatId),
+    /// Sets or clears a per-chat wallpaper override.
+    GbSetChatWallpaper {
+        chat: ChatId,
+        color: Option<crate::settings::WallpaperColor>,
+        image: Option<PathBuf>,
+    },
+    /// Picks a local wallpaper image file for a specific chat.
+    GbPickChatWallpaperImage(ChatId),
+    /// Dispatches a sticker after user confirmation.
+    GbSendConfirmedSticker,
+    /// Dispatches a voice recording after user confirmation.
+    GbSendConfirmedVoice,
+    /// Starts a voice or video call after user confirmation.
+    GbStartConfirmedCall {
+        chat: ChatId,
+        video: bool,
+    },
+    /// Sends a bulk broadcast message to all selected chats.
+    GbSendBroadcast,
+    /// Queues a scheduled message for automatic delivery.
+    GbAddScheduled {
+        chat: ChatId,
+        text: String,
+        delay_secs: i64,
+    },
 }
 
 #[cfg(test)]

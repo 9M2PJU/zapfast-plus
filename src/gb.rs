@@ -1,0 +1,776 @@
+//! GBWhatsApp-inspired privacy, productivity, media, status, and appearance
+//! extensions for ZapFast.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::{ChatId, Message};
+use crate::settings::WallpaperColor;
+
+/// Quick reply template expanded from `/shortcut` in the composer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickReply {
+    pub shortcut: String,
+    pub text: String,
+}
+
+/// Scheduled message waiting to be sent when `send_at` (Unix seconds) arrives.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledMessage {
+    pub id: u64,
+    pub chat: ChatId,
+    pub chat_label: String,
+    pub text: String,
+    pub send_at: i64,
+}
+
+/// Auto-reply rule matched against live incoming direct (or group) messages.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoReplyRule {
+    pub id: u64,
+    pub enabled: bool,
+    /// Case-insensitive substring; empty matches any incoming text message.
+    pub keyword: String,
+    pub reply: String,
+    /// Local hour window `[start_hour, end_hour)` (`0..=24`; `0..24` = always).
+    pub start_hour: u8,
+    pub end_hour: u8,
+    pub allow_groups: bool,
+}
+
+/// Reminder attached to a received or sent message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageReminder {
+    pub id: u64,
+    pub chat: ChatId,
+    pub chat_label: String,
+    pub message_id: String,
+    pub preview: String,
+    pub remind_at: i64,
+}
+
+/// Per-chat wallpaper override (colour or local image path).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatWallpaper {
+    #[serde(default)]
+    pub color: Option<WallpaperColor>,
+    #[serde(default)]
+    pub image: Option<PathBuf>,
+}
+
+/// Media kind of a captured WhatsApp Status update (`status@broadcast`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusKind {
+    Text,
+    Image,
+    Video,
+}
+
+/// Captured WhatsApp Status update stored locally for anonymous viewing,
+/// anti-delete preservation, and one-click saving.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusEntry {
+    pub id: String,
+    pub sender: String,
+    pub sender_name: Option<String>,
+    pub timestamp: i64,
+    pub kind: StatusKind,
+    pub text: Option<String>,
+    pub media_path: Option<PathBuf>,
+    pub mime: Option<String>,
+    #[serde(default)]
+    pub deleted_by_sender: bool,
+    #[serde(default)]
+    pub viewed: bool,
+}
+
+/// Backend-side GB flags forwarded to the WhatsApp worker via `Command::SetGbConfig`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GbWorkerConfig {
+    pub freeze_last_seen: bool,
+    pub ghost_mode: bool,
+    pub read_receipts_on_reply: bool,
+    pub anti_delete_messages: bool,
+    pub anti_delete_status: bool,
+    pub anonymous_status_view: bool,
+    pub send_images_hd: bool,
+}
+
+/// Persistent GBWhatsApp-inspired settings stored under `settings.json -> "gb"`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GbSettings {
+    // --- Privacidade e discrição (1-10) ---
+    /// 1. Freeze last seen / online presence.
+    pub freeze_last_seen: bool,
+    /// 2. Hide "recording audio…" state (paired with `send_typing`).
+    pub hide_recording: bool,
+    /// 3. Send read receipts only after replying in a chat.
+    pub read_receipts_on_reply: bool,
+    /// 4. Ghost mode: freeze last seen, hide typing/recording, block read/status receipts.
+    pub ghost_mode: bool,
+    /// 5. Anti-delete messages: preserve content when a sender revokes a message.
+    pub anti_delete_messages: bool,
+    /// 6. Anti-delete status: keep captured status updates even if revoked by sender.
+    pub anti_delete_status: bool,
+    /// 7. View status anonymously without sending read receipts.
+    pub anonymous_status_view: bool,
+    /// 8. Privacy blur mode: hide chat names, avatars, and previews until hovered.
+    pub privacy_blur_mode: bool,
+    /// 8b. Also obscure open conversation bubbles while privacy blur is active.
+    pub privacy_blur_messages: bool,
+
+    // --- Mensagens e produtividade (11-20) ---
+    /// 11. Scheduled messages queued for automatic dispatch.
+    pub scheduled_messages: Vec<ScheduledMessage>,
+    /// 12. Master switch for keyword/schedule auto-replies.
+    pub auto_reply_enabled: bool,
+    /// 12b. Configured auto-reply rules.
+    pub auto_reply_rules: Vec<AutoReplyRule>,
+    /// 15. Quick reply `/shortcut` templates.
+    pub quick_replies: Vec<QuickReply>,
+    /// 16. Show "Translate" action in message menu and display inline translations.
+    pub translator_enabled: bool,
+    /// 16b. Target ISO language code for inline translation (e.g. `"pt"`, `"en"`, `"es"`).
+    pub translator_target_lang: String,
+    /// 17a. Ask confirmation before sending a sticker.
+    pub confirm_before_send_sticker: bool,
+    /// 17b. Ask confirmation before sending a voice recording.
+    pub confirm_before_send_voice: bool,
+    /// 18a. Hide voice and video call buttons from the chat header/menu.
+    pub hide_call_buttons: bool,
+    /// 18b. Ask confirmation before starting any voice or video call.
+    pub confirm_before_call: bool,
+    /// 20. Pending message reminders.
+    pub reminders: Vec<MessageReminder>,
+
+    // --- Mídia e áudio (21-25) ---
+    /// 23. Cycle through all custom voice speeds (1x, 1.25x, 1.5x, 1.75x, 2x, 2.5x).
+    pub cycle_all_voice_speeds: bool,
+    /// 25. Send outgoing images in high quality (HD) by default.
+    pub send_images_hd: bool,
+
+    // --- Interface e organização (26-30) ---
+    /// 26. Show GB-style top tabs (Conversas, Não lidas, Grupos, Favoritos) in chat list.
+    pub classic_chat_tabs: bool,
+    /// 27a. Allow pinning more than 3 chats locally at the top of the list.
+    pub unlimited_local_pins: bool,
+    /// 27b. Chat IDs pinned locally beyond WhatsApp's 3-pin limit.
+    pub local_pinned_chats: Vec<ChatId>,
+    /// 28. Contact JIDs that trigger a desktop notification when coming online.
+    pub notify_online_contacts: Vec<ChatId>,
+    /// 29a. Custom message bubble corner radius in points (`0.0` = theme default).
+    pub bubble_corner_radius: f32,
+    /// 29b. Message text font scale multiplier (`0.8..=1.5`, default `1.0`).
+    pub message_font_scale: f32,
+    /// 29c. Render message bodies in a monospace font.
+    pub monospace_messages: bool,
+    /// 30. Per-chat wallpaper overrides (colour or image path).
+    pub chat_wallpapers: BTreeMap<ChatId, ChatWallpaper>,
+}
+
+impl Default for GbSettings {
+    fn default() -> Self {
+        Self {
+            freeze_last_seen: false,
+            hide_recording: false,
+            read_receipts_on_reply: false,
+            ghost_mode: false,
+            anti_delete_messages: false,
+            anti_delete_status: true,
+            anonymous_status_view: true,
+            privacy_blur_mode: false,
+            privacy_blur_messages: false,
+            scheduled_messages: Vec::new(),
+            auto_reply_enabled: false,
+            auto_reply_rules: Vec::new(),
+            quick_replies: vec![
+                QuickReply {
+                    shortcut: "/oi".into(),
+                    text: "Olá! Já já te respondo.".into(),
+                },
+                QuickReply {
+                    shortcut: "/ocupado".into(),
+                    text: "Estou ocupado agora, te retorno assim que puder.".into(),
+                },
+            ],
+            translator_enabled: true,
+            translator_target_lang: "pt".into(),
+            confirm_before_send_sticker: false,
+            confirm_before_send_voice: false,
+            hide_call_buttons: false,
+            confirm_before_call: false,
+            reminders: Vec::new(),
+            cycle_all_voice_speeds: true,
+            send_images_hd: true,
+            classic_chat_tabs: false,
+            unlimited_local_pins: true,
+            local_pinned_chats: Vec::new(),
+            notify_online_contacts: Vec::new(),
+            bubble_corner_radius: 0.0,
+            message_font_scale: 1.0,
+            monospace_messages: false,
+            chat_wallpapers: BTreeMap::new(),
+        }
+    }
+}
+
+impl GbSettings {
+    pub fn worker_config(&self) -> GbWorkerConfig {
+        GbWorkerConfig {
+            freeze_last_seen: self.freeze_last_seen || self.ghost_mode,
+            ghost_mode: self.ghost_mode,
+            read_receipts_on_reply: self.read_receipts_on_reply,
+            anti_delete_messages: self.anti_delete_messages,
+            anti_delete_status: self.anti_delete_status,
+            anonymous_status_view: self.anonymous_status_view || self.ghost_mode,
+            send_images_hd: self.send_images_hd,
+        }
+    }
+
+    pub fn is_locally_pinned(&self, chat: &str) -> bool {
+        self.unlimited_local_pins && self.local_pinned_chats.iter().any(|id| id == chat)
+    }
+
+    pub fn toggle_local_pin(&mut self, chat: &str) -> bool {
+        if let Some(pos) = self.local_pinned_chats.iter().position(|id| id == chat) {
+            self.local_pinned_chats.remove(pos);
+            false
+        } else {
+            self.local_pinned_chats.push(chat.to_owned());
+            true
+        }
+    }
+
+    pub fn is_watching_online(&self, chat: &str) -> bool {
+        self.notify_online_contacts.iter().any(|id| id == chat)
+    }
+
+    pub fn toggle_watch_online(&mut self, chat: &str) -> bool {
+        if let Some(pos) = self.notify_online_contacts.iter().position(|id| id == chat) {
+            self.notify_online_contacts.remove(pos);
+            false
+        } else {
+            self.notify_online_contacts.push(chat.to_owned());
+            true
+        }
+    }
+
+    pub fn next_id(&self) -> u64 {
+        let max_sched = self.scheduled_messages.iter().map(|m| m.id).max().unwrap_or(0);
+        let max_rule = self.auto_reply_rules.iter().map(|r| r.id).max().unwrap_or(0);
+        let max_rem = self.reminders.iter().map(|r| r.id).max().unwrap_or(0);
+        max_sched.max(max_rule).max(max_rem).saturating_add(1)
+    }
+}
+
+/// Ephemeral runtime state for GB features (never serialized directly into `settings.json`).
+#[derive(Default)]
+pub struct GbRuntimeState {
+    /// Chats with deferred read receipts waiting for the user to send a reply (#3).
+    pub pending_read_receipts: HashSet<ChatId>,
+    /// Messages whose sender sent a REVOKE while `anti_delete_messages` was on (#5).
+    pub revoked_preserved: HashSet<(ChatId, String)>,
+    /// Captured status updates (`status@broadcast`) newest first (#6, #7, #21).
+    pub statuses: Vec<StatusEntry>,
+    /// Inline translation results keyed by `(chat_id, message_id)` (#16).
+    pub translations: HashMap<(ChatId, String), TranslationState>,
+    /// Background translation results channel (#16).
+    pub translation_tx: Option<std::sync::mpsc::Sender<TranslationResult>>,
+    pub translation_rx: Option<std::sync::mpsc::Receiver<TranslationResult>>,
+    /// Per-chat cooldown timestamps (Unix secs) to prevent auto-reply loops (#12).
+    pub auto_reply_cooldowns: HashMap<ChatId, i64>,
+    /// Fired reminders currently shown as in-app alert banners (#20).
+    pub active_reminders: Vec<MessageReminder>,
+    /// Contacts last observed as online so notifications trigger only on transitions (#28).
+    pub known_online: HashSet<ChatId>,
+    /// Per-chat custom wallpaper image decoded off the UI thread (#30).
+    pub chat_wallpaper: crate::wallpaper::CustomImage,
+    /// Pending sticker path waiting for user confirmation (#17).
+    pub pending_sticker_confirm: Option<PathBuf>,
+    /// Pending voice recording samples waiting for user confirmation (#17).
+    pub pending_voice_confirm: Option<(ChatId, Vec<f32>)>,
+    /// Pending call waiting for user confirmation (#18): `(chat, is_video)`.
+    pub pending_call_confirm: Option<(ChatId, bool)>,
+    /// Draft state for Settings quick-send / scheduler / broadcast / rules forms.
+    pub draft_phone: String,
+    pub draft_phone_msg: String,
+    pub draft_sched_chat: String,
+    pub draft_sched_text: String,
+    pub draft_sched_minutes: u32,
+    pub draft_qr_shortcut: String,
+    pub draft_qr_text: String,
+    pub draft_ar_keyword: String,
+    pub draft_ar_reply: String,
+    pub draft_ar_start_hour: u8,
+    pub draft_ar_end_hour: u8,
+    pub draft_ar_groups: bool,
+    pub draft_broadcast_text: String,
+    pub draft_broadcast_search: String,
+    pub draft_broadcast_targets: HashSet<ChatId>,
+    pub status_selected: Option<String>,
+    /// Last tick second for scheduled messages / reminders.
+    pub last_tick_sec: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TranslationState {
+    Loading,
+    Ready(String),
+    Failed(String),
+}
+
+pub struct TranslationResult {
+    pub chat: ChatId,
+    pub message_id: String,
+    pub result: Result<String, String>,
+}
+
+impl GbRuntimeState {
+    pub fn ensure_translation_channel(&mut self) -> std::sync::mpsc::Sender<TranslationResult> {
+        if let Some(tx) = &self.translation_tx {
+            return tx.clone();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.translation_tx = Some(tx.clone());
+        self.translation_rx = Some(rx);
+        tx
+    }
+
+    pub fn poll_translations(&mut self) -> bool {
+        let Some(rx) = &self.translation_rx else {
+            return false;
+        };
+        let mut changed = false;
+        while let Ok(item) = rx.try_recv() {
+            let state = match item.result {
+                Ok(text) => TranslationState::Ready(text),
+                Err(err) => TranslationState::Failed(err),
+            };
+            self.translations.insert((item.chat, item.message_id), state);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Loads saved status updates from `path` (best-effort).
+    pub fn load_statuses(&mut self, path: &Path) {
+        if let Ok(raw) = std::fs::read_to_string(path)
+            && let Ok(list) = serde_json::from_str::<Vec<StatusEntry>>(&raw)
+        {
+            self.statuses = list;
+        }
+    }
+
+    /// Persists captured status updates (capped to the 200 newest entries).
+    pub fn save_statuses(&mut self, path: &Path) {
+        if self.statuses.len() > 200 {
+            self.statuses.truncate(200);
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&self.statuses) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    pub fn upsert_status(&mut self, entry: StatusEntry) {
+        if let Some(existing) = self.statuses.iter_mut().find(|s| s.id == entry.id) {
+            if entry.media_path.is_some() {
+                existing.media_path = entry.media_path;
+            }
+            if entry.text.is_some() {
+                existing.text = entry.text;
+            }
+            if entry.sender_name.is_some() {
+                existing.sender_name = entry.sender_name;
+            }
+            return;
+        }
+        self.statuses.insert(0, entry);
+        if self.statuses.len() > 200 {
+            self.statuses.truncate(200);
+        }
+    }
+
+    pub fn handle_status_revoke(&mut self, status_id: &str, anti_delete: bool) -> bool {
+        if anti_delete {
+            if let Some(entry) = self.statuses.iter_mut().find(|s| s.id == status_id) {
+                entry.deleted_by_sender = true;
+                return true;
+            }
+            false
+        } else {
+            let before = self.statuses.len();
+            self.statuses.retain(|s| s.id != status_id);
+            self.statuses.len() != before
+        }
+    }
+}
+
+/// Normalizes a user-entered phone number into a WhatsApp JID (`<digits>@s.whatsapp.net`).
+pub fn normalize_phone_jid(raw: &str) -> Option<ChatId> {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() < 7 || digits.len() > 16 {
+        return None;
+    }
+    Some(format!("{digits}@s.whatsapp.net"))
+}
+
+/// Expands a quick-reply shortcut if `text` equals a shortcut or ends with
+/// `<shortcut> ` (space-triggered inline expansion).
+pub fn expand_quick_reply(text: &str, replies: &[QuickReply], on_send: bool) -> Option<String> {
+    if replies.is_empty() || text.is_empty() {
+        return None;
+    }
+    if on_send {
+        let trimmed = text.trim();
+        for qr in replies {
+            let key = qr.shortcut.trim();
+            if !key.is_empty() && trimmed.eq_ignore_ascii_case(key) {
+                return Some(qr.text.clone());
+            }
+        }
+        return None;
+    }
+    // Inline expansion when user finishes typing `<shortcut> ` at the end.
+    if let Some(without_space) = text.strip_suffix(' ') {
+        for qr in replies {
+            let key = qr.shortcut.trim();
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(prefix) = without_space.strip_suffix(key)
+                && (prefix.is_empty() || prefix.ends_with(char::is_whitespace))
+            {
+                return Some(format!("{prefix}{} ", qr.text));
+            }
+        }
+    }
+    None
+}
+
+/// Checks whether `hour` (0..=23) falls inside `[start, end)`.
+/// Supports wrap-around windows like `22..7` (10 PM to 7 AM).
+pub fn hour_in_window(hour: u8, start: u8, end: u8) -> bool {
+    if start == end || (start == 0 && end >= 24) {
+        return true;
+    }
+    let start = start % 24;
+    let end = end % 24;
+    if start < end {
+        hour >= start && hour < end
+    } else {
+        hour >= start || hour < end
+    }
+}
+
+/// Finds the first enabled auto-reply rule matching an incoming message.
+pub fn match_auto_reply<'a>(
+    rules: &'a [AutoReplyRule],
+    text: &str,
+    is_group: bool,
+    local_hour: u8,
+) -> Option<&'a AutoReplyRule> {
+    let lower = text.to_lowercase();
+    rules.iter().find(|rule| {
+        if !rule.enabled || rule.reply.trim().is_empty() {
+            return false;
+        }
+        if is_group && !rule.allow_groups {
+            return false;
+        }
+        if !hour_in_window(local_hour, rule.start_hour, rule.end_hour) {
+            return false;
+        }
+        let kw = rule.keyword.trim().to_lowercase();
+        kw.is_empty() || lower.contains(&kw)
+    })
+}
+
+/// Current local hour (`0..=23`).
+pub fn current_local_hour() -> u8 {
+    jiff::Zoned::now().hour().clamp(0, 23) as u8
+}
+
+/// Minimum seconds between automatic replies to the same chat.
+pub const AUTO_REPLY_COOLDOWN_SECS: i64 = 300;
+
+/// Supported target languages for inline bubble translation.
+pub const TRANSLATE_LANGS: &[(&str, &str)] = &[
+    ("pt", "Português"),
+    ("en", "English"),
+    ("es", "Español"),
+    ("fr", "Français"),
+    ("de", "Deutsch"),
+    ("it", "Italiano"),
+    ("ja", "日本語"),
+];
+
+/// Translates `text` into `target_lang` via Google Translate's public GTX endpoint
+/// using ZapFast's proxy-aware `ureq` client.
+pub fn translate_text_sync(text: &str, target_lang: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Texto vazio".into());
+    }
+    let encoded = percent_encode(trimmed);
+    let url = format!(
+        "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={target_lang}&dt=t&q={encoded}"
+    );
+    let agent = crate::proxy::agent();
+    let body = agent
+        .get(&url)
+        .header("User-Agent", "Mozilla/5.0")
+        .call()
+        .map_err(|e| format!("Falha ao traduzir: {e}"))?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Resposta inválida: {e}"))?;
+    parse_gtx_translation(&body).ok_or_else(|| "Não foi possível interpretar a tradução".into())
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn parse_gtx_translation(json: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let segments = value.get(0)?.as_array()?;
+    let mut out = String::new();
+    for seg in segments {
+        if let Some(piece) = seg.get(0).and_then(|v| v.as_str()) {
+            out.push_str(piece);
+        }
+    }
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Resolves the user's Downloads folder (falling back to `download_folder` or `$HOME/Downloads`).
+pub fn resolve_downloads_dir(configured: Option<&Path>) -> PathBuf {
+    if let Some(dir) = configured {
+        return dir.to_path_buf();
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let dl = PathBuf::from(home).join("Downloads");
+        if dl.exists() {
+            return dl;
+        }
+    }
+    std::env::temp_dir()
+}
+
+/// Exports a sticker file as either PNG (re-encoded via `image`) or original WebP into `dest_dir`.
+pub fn export_sticker_file(
+    source: &Path,
+    dest_dir: &Path,
+    as_png: bool,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dest_dir).map_err(|e| format!("Não foi possível criar pasta: {e}"))?;
+    let stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("sticker");
+    let ts = crate::util::now();
+    if as_png {
+        let img = image::open(source)
+            .map_err(|e| format!("Não foi possível decodificar figurinha: {e}"))?;
+        let dest = dest_dir.join(format!("sticker-{stem}-{ts}.png"));
+        img.save_with_format(&dest, image::ImageFormat::Png)
+            .map_err(|e| format!("Erro ao salvar PNG: {e}"))?;
+        Ok(dest)
+    } else {
+        let ext = source
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("webp");
+        let dest = dest_dir.join(format!("sticker-{stem}-{ts}.{ext}"));
+        std::fs::copy(source, &dest).map_err(|e| format!("Erro ao copiar figurinha: {e}"))?;
+        Ok(dest)
+    }
+}
+
+/// Copies a captured status media file into `dest_dir` with a readable name.
+pub fn save_status_media(entry: &StatusEntry, dest_dir: &Path) -> Result<PathBuf, String> {
+    let source = entry
+        .media_path
+        .as_ref()
+        .ok_or_else(|| "Este status ainda não tem mídia baixada".to_owned())?;
+    if !source.exists() {
+        return Err("Arquivo de mídia do status não encontrado".into());
+    }
+    std::fs::create_dir_all(dest_dir).map_err(|e| format!("Erro ao criar pasta: {e}"))?;
+    let ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or(match entry.kind {
+            StatusKind::Video => "mp4",
+            StatusKind::Image => "jpg",
+            StatusKind::Text => "txt",
+        });
+    let safe_sender: String = entry
+        .sender_name
+        .as_deref()
+        .unwrap_or(&entry.sender)
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .take(24)
+        .collect();
+    let dest = dest_dir.join(format!("status-{safe_sender}-{}.{ext}", entry.timestamp));
+    std::fs::copy(source, &dest).map_err(|e| format!("Erro ao salvar status: {e}"))?;
+    Ok(dest)
+}
+
+/// Exports all locally downloaded media files from `messages` into `dest_dir/ZapFast-<label>/`,
+/// returning `(copied_count, missing_message_ids, folder_path)`.
+pub fn export_chat_media(
+    chat_label: &str,
+    messages: &[Message],
+    dest_root: &Path,
+) -> Result<(usize, Vec<String>, PathBuf), String> {
+    let safe_name: String = chat_label
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' })
+        .take(32)
+        .collect();
+    let folder = dest_root.join(format!(
+        "ZapFast-Media-{}",
+        if safe_name.is_empty() { "chat" } else { &safe_name }
+    ));
+    std::fs::create_dir_all(&folder).map_err(|e| format!("Erro ao criar pasta: {e}"))?;
+
+    let mut copied = 0usize;
+    let mut missing = Vec::new();
+    for msg in messages {
+        let Some(media) = msg.content.media() else {
+            continue;
+        };
+        if let Some(src) = &media.path
+            && src.exists()
+        {
+            let name = src
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("{}.bin", msg.id));
+            let dst = folder.join(format!("{}-{name}", msg.timestamp));
+            if std::fs::copy(src, &dst).is_ok() {
+                copied += 1;
+            }
+        } else {
+            missing.push(msg.id.clone());
+        }
+    }
+    Ok((copied, missing, folder))
+}
+
+/// Formats a Unix timestamp as `DD/MM HH:MM` in local time for reminders/schedules/statuses.
+pub fn format_local_short(ts: i64) -> String {
+    jiff::Timestamp::from_second(ts)
+        .map(|t| t.to_zoned(jiff::tz::TimeZone::system()))
+        .map(|z| format!("{:02}/{:02} {:02}:{:02}", z.day(), z.month(), z.hour(), z.minute()))
+        .unwrap_or_else(|_| ts.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_reply_expands_on_space_and_on_send() {
+        let list = vec![
+            QuickReply {
+                shortcut: "/pix".into(),
+                text: "chave@pix.com".into(),
+            },
+            QuickReply {
+                shortcut: "/oi".into(),
+                text: "Olá!".into(),
+            },
+        ];
+        assert_eq!(
+            expand_quick_reply("/pix ", &list, false).as_deref(),
+            Some("chave@pix.com ")
+        );
+        assert_eq!(
+            expand_quick_reply("segue /pix ", &list, false).as_deref(),
+            Some("segue chave@pix.com ")
+        );
+        assert_eq!(
+            expand_quick_reply("/pix", &list, true).as_deref(),
+            Some("chave@pix.com")
+        );
+        assert_eq!(expand_quick_reply("foo/pix ", &list, false), None);
+    }
+
+    #[test]
+    fn auto_reply_matches_keyword_and_wrap_around_hours() {
+        let rules = vec![AutoReplyRule {
+            id: 1,
+            enabled: true,
+            keyword: "preço".into(),
+            reply: "A tabela está em nosso site.".into(),
+            start_hour: 22,
+            end_hour: 8,
+            allow_groups: false,
+        }];
+        assert!(match_auto_reply(&rules, "Qual o PREÇO?", false, 23).is_some());
+        assert!(match_auto_reply(&rules, "Qual o preço?", false, 7).is_some());
+        assert!(match_auto_reply(&rules, "Qual o preço?", false, 14).is_none());
+        assert!(match_auto_reply(&rules, "Qual o preço?", true, 23).is_none());
+    }
+
+    #[test]
+    fn phone_jid_normalization() {
+        assert_eq!(
+            normalize_phone_jid("+55 (11) 99999-8888").as_deref(),
+            Some("5511999998888@s.whatsapp.net")
+        );
+        assert_eq!(normalize_phone_jid("123"), None);
+    }
+
+    #[test]
+    fn gtx_translation_parser_joins_segments() {
+        let sample = r#"[[["Olá mundo","Hello world",null,null,1],["!","!",null,null,1]],null,"en"]"#;
+        assert_eq!(
+            parse_gtx_translation(sample).as_deref(),
+            Some("Olá mundo!")
+        );
+    }
+
+    #[test]
+    fn status_store_respects_anti_delete() {
+        let mut rt = GbRuntimeState::default();
+        rt.upsert_status(StatusEntry {
+            id: "st1".into(),
+            sender: "5511@s.whatsapp.net".into(),
+            sender_name: Some("Ana".into()),
+            timestamp: 100,
+            kind: StatusKind::Text,
+            text: Some("Bom dia".into()),
+            media_path: None,
+            mime: None,
+            deleted_by_sender: false,
+            viewed: false,
+        });
+        assert!(rt.handle_status_revoke("st1", true));
+        assert_eq!(rt.statuses.len(), 1);
+        assert!(rt.statuses[0].deleted_by_sender);
+        assert!(rt.handle_status_revoke("st1", false));
+        assert!(rt.statuses.is_empty());
+    }
+}

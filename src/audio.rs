@@ -60,8 +60,8 @@ impl Status {
     };
 }
 
-/// Playback speeds, in ascending order, matching the phone.
-pub const SPEEDS: [f32; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
+/// Playback speeds, in ascending order (including 2.5x).
+pub const SPEEDS: [f32; 6] = [1.0, 1.25, 1.5, 1.75, 2.0, 2.5];
 
 /// Speeds the speed chip cycles through, as on the phone. The others are
 /// chosen from the message menu.
@@ -74,6 +74,18 @@ pub fn next_cycled_speed(speed: f32) -> f32 {
         .into_iter()
         .find(|&candidate| candidate > speed)
         .unwrap_or(CYCLED_SPEEDS[0])
+}
+
+/// Cycles through either all custom speeds (`1x..=2.5x`) or standard (`1x/1.5x/2x`).
+pub fn next_speed(speed: f32, all_speeds: bool) -> f32 {
+    if all_speeds {
+        SPEEDS
+            .into_iter()
+            .find(|&candidate| candidate > speed + 0.01)
+            .unwrap_or(SPEEDS[0])
+    } else {
+        next_cycled_speed(speed)
+    }
 }
 
 /// The supported speed nearest to `speed`; non-finite speeds give 1x.
@@ -1383,7 +1395,7 @@ mod tests {
         assert_eq!(supported_speed(1.4), 1.5);
         assert_eq!(supported_speed(1.8), 1.75);
         assert_eq!(supported_speed(0.5), 1.0);
-        assert_eq!(supported_speed(4.0), 2.0);
+        assert_eq!(supported_speed(4.0), 2.5);
         assert_eq!(supported_speed(f32::INFINITY), 1.0);
         for speed in SPEEDS {
             assert_eq!(supported_speed(speed), speed);
@@ -1470,7 +1482,7 @@ mod tests {
         player.set_speed(f32::INFINITY);
         assert_eq!(player.speed(), 1.0);
         player.set_speed(50.0);
-        assert_eq!(player.speed(), 2.0);
+        assert_eq!(player.speed(), 2.5);
         player.set_speed(-3.0);
         assert_eq!(player.speed(), 1.0);
     }

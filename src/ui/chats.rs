@@ -603,6 +603,62 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
     }
     let palette = app.palette;
     ui.add_space(8.0);
+    if app.settings.gb.classic_chat_tabs {
+        const GB_TABS: [(ChatFilter, &str); 4] = [
+            (ChatFilter::All, "Conversas"),
+            (ChatFilter::Unread, "Não lidas"),
+            (ChatFilter::Groups, "Grupos"),
+            (ChatFilter::Favorites, "Favoritos"),
+        ];
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let tab_w = ((ui.available_width() - 6.0) / GB_TABS.len() as f32).max(52.0);
+            for (filter, label) in GB_TABS {
+                let count = match filter {
+                    ChatFilter::All => 0,
+                    _ => app.unread_chats(filter),
+                };
+                let selected = !app.locked_folder_open()
+                    && !app.show_archived
+                    && app.label_filter.is_none()
+                    && app.chat_filter == filter;
+                let text = if count > 0 {
+                    format!("{label} ({count})")
+                } else {
+                    label.to_owned()
+                };
+                let (rect, resp) = ui.allocate_exact_size(vec2(tab_w, 30.0), Sense::click());
+                if resp.hovered() && !selected {
+                    ui.painter()
+                        .rect_filled(rect, egui::CornerRadius::same(6), palette.surface_hover);
+                }
+                let color = if selected { palette.accent } else { palette.secondary };
+                let galley = ui.painter().layout_no_wrap(
+                    text,
+                    if selected { theme::semibold(12.0) } else { theme::medium(12.0) },
+                    color,
+                );
+                let pos = pos2(
+                    rect.center().x - galley.size().x / 2.0,
+                    rect.center().y - galley.size().y / 2.0,
+                );
+                ui.painter().galley(pos, galley, color);
+                if selected {
+                    let bar = Rect::from_min_max(
+                        pos2(rect.left() + 6.0, rect.bottom() - 2.5),
+                        pos2(rect.right() - 6.0, rect.bottom()),
+                    );
+                    ui.painter()
+                        .rect_filled(bar, egui::CornerRadius::same(2), palette.accent);
+                }
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    let next = if selected { ChatFilter::All } else { filter };
+                    app.actions.push(Action::SetChatFilter(next));
+                }
+            }
+        });
+        return;
+    }
     let output = widgets::chip_scroll_row(ui, "chat-filters", |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
@@ -1560,19 +1616,32 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
         } else if response.hovered() {
             widgets::row_highlight(ui, &palette, rect, palette.surface_hover);
         }
+        let blur_row = app.settings.gb.privacy_blur_mode && !response.hovered();
         let avatar_rect =
             Rect::from_center_size(pos2(rect.left() + 38.0, rect.center().y), Vec2::splat(48.0));
-        let picture = app.avatar(&chat.id);
-        widgets::paint_avatar(
-            ui,
-            &palette,
-            avatar_rect,
-            &title,
-            &chat.id,
-            picture.as_deref(),
-        );
-        if chat.disappearing_timer().is_some() {
-            widgets::paint_disappearing_badge(ui, &palette, avatar_rect);
+        if blur_row {
+            ui.painter()
+                .circle_filled(avatar_rect.center(), 24.0, palette.surface_active);
+            theme::paint_icon(
+                ui,
+                Icon::EyeOff,
+                Rect::from_center_size(avatar_rect.center(), Vec2::splat(18.0)),
+                18.0,
+                palette.dim,
+            );
+        } else {
+            let picture = app.avatar(&chat.id);
+            widgets::paint_avatar(
+                ui,
+                &palette,
+                avatar_rect,
+                &title,
+                &chat.id,
+                picture.as_deref(),
+            );
+            if chat.disappearing_timer().is_some() {
+                widgets::paint_disappearing_badge(ui, &palette, avatar_rect);
+            }
         }
 
         let left = rect.left() + 76.0;
@@ -1603,7 +1672,8 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
         } else {
             theme::medium(14.5)
         };
-        let name = widgets::line(ui, &title, name_font, palette.text, name_width, 1);
+        let shown_title: &str = if blur_row { "••••••••" } else { &title };
+        let name = widgets::line(ui, shown_title, name_font, palette.text, name_width, 1);
         name.paint(ui, pos2(left, name_top), palette.text);
 
         // Leave room for badges beside the latest-message preview.
@@ -1634,7 +1704,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
                 .paint_at(ui, icon_rect);
             badge_right -= 20.0;
         }
-        if chat.pinned {
+        if chat.pinned || app.settings.gb.is_locally_pinned(&chat.id) {
             let icon_rect =
                 Rect::from_center_size(pos2(badge_right - 8.0, line_y + 8.0), Vec2::splat(14.0));
             Icon::Pin.image(palette.dim, 14.0).paint_at(ui, icon_rect);
@@ -1647,7 +1717,16 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
         } else {
             palette.dim
         };
-        let preview = if !typing.is_empty() {
+        let preview = if blur_row {
+            widgets::line(
+                ui,
+                "••••••••••••",
+                theme::regular(13.0),
+                palette.dim,
+                (badge_right - x).max(0.0),
+                1,
+            )
+        } else if !typing.is_empty() {
             let recording = typing[0].2 == ChatActivity::RecordingAudio;
             let who = if chat.is_group() && recording {
                 crate::i18n::gettext(app.locale, "{name} is recording audio…")
@@ -2138,7 +2217,8 @@ fn context_menu(app: &mut App, ui: &mut egui::Ui, chat: &Chat, palette: &Palette
     {
         app.actions.push(Action::MarkUnread(chat.id.clone()));
     }
-    let pin_label = if chat.pinned {
+    let is_pinned = chat.pinned || app.settings.gb.is_locally_pinned(&chat.id);
+    let pin_label = if is_pinned {
         crate::i18n::gettext(locale, "Unpin")
     } else {
         crate::i18n::gettext(locale, "Pin to top")
@@ -2146,11 +2226,11 @@ fn context_menu(app: &mut App, ui: &mut egui::Ui, chat: &Chat, palette: &Palette
     if widgets::menu_item(
         ui,
         palette,
-        Some(if chat.pinned { Icon::PinOff } else { Icon::Pin }),
+        Some(if is_pinned { Icon::PinOff } else { Icon::Pin }),
         pin_label.as_ref(),
     ) {
         app.actions
-            .push(Action::SetPinned(chat.id.clone(), !chat.pinned));
+            .push(Action::SetPinned(chat.id.clone(), !is_pinned));
     }
     // Channels cannot be favorites, as on the phone.
     if !chat.is_channel() {

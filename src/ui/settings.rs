@@ -20,7 +20,7 @@ pub const SEARCH_ID: &str = "settings-search";
 /// A settings string with its English source, so the search finds a
 /// translated setting by either wording.
 #[derive(Clone, Debug, Default)]
-struct Text {
+pub(super) struct Text {
     shown: Cow<'static, str>,
     source: Cow<'static, str>,
 }
@@ -107,20 +107,20 @@ enum Control {
 }
 
 /// A titled card of settings, drawn only when the search leaves a row in it.
-struct Section {
+pub(super) struct Section {
     title: Text,
     entries: Vec<(Row, Control)>,
 }
 
 impl Section {
-    fn new(title: Text) -> Self {
+    pub(super) fn new(title: Text) -> Self {
         Self {
             title,
             entries: Vec::new(),
         }
     }
 
-    fn row(
+    pub(super) fn row(
         &mut self,
         title: impl Into<Text>,
         description: impl Into<Text>,
@@ -162,7 +162,11 @@ impl Section {
         self.entries.push((row, Control::AccountToggle(field)));
     }
 
-    fn block(&mut self, keywords: Vec<Text>, draw: impl FnOnce(&mut egui::Ui, &mut App) + 'static) {
+    pub(super) fn block(
+        &mut self,
+        keywords: Vec<Text>,
+        draw: impl FnOnce(&mut egui::Ui, &mut App) + 'static,
+    ) {
         let row = Row {
             keywords,
             ..Row::default()
@@ -904,7 +908,7 @@ fn sections(app: &App) -> Vec<Section> {
         |ui, app| about(app, ui),
     );
 
-    vec![
+    let mut all = vec![
         appearance,
         chats,
         notifications,
@@ -912,8 +916,10 @@ fn sections(app: &App) -> Vec<Section> {
         system,
         account_section,
         files,
-        about_section,
-    ]
+    ];
+    super::gb::append_sections(app, &mut all);
+    all.push(about_section);
+    all
 }
 
 /// The app lock: a password, how long ZapFast may go unused, and the form

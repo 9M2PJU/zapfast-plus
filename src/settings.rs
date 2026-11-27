@@ -326,18 +326,28 @@ impl WallpaperColor {
 #[serde(rename_all = "snake_case")]
 pub enum AutoLock {
     OneMinute,
+    FiveMinutes,
     #[default]
     FifteenMinutes,
+    ThirtyMinutes,
     OneHour,
 }
 
 impl AutoLock {
-    pub const ALL: [AutoLock; 3] = [Self::OneMinute, Self::FifteenMinutes, Self::OneHour];
+    pub const ALL: [AutoLock; 5] = [
+        Self::OneMinute,
+        Self::FiveMinutes,
+        Self::FifteenMinutes,
+        Self::ThirtyMinutes,
+        Self::OneHour,
+    ];
 
     pub fn duration(self) -> std::time::Duration {
         std::time::Duration::from_secs(match self {
             Self::OneMinute => 60,
+            Self::FiveMinutes => 5 * 60,
             Self::FifteenMinutes => 15 * 60,
+            Self::ThirtyMinutes => 30 * 60,
             Self::OneHour => 60 * 60,
         })
     }
@@ -345,7 +355,9 @@ impl AutoLock {
     pub fn label(self, locale: crate::i18n::Locale) -> std::borrow::Cow<'static, str> {
         match self {
             Self::OneMinute => crate::i18n::gettext(locale, "After 1 minute"),
+            Self::FiveMinutes => std::borrow::Cow::Borrowed("Após 5 minutos"),
             Self::FifteenMinutes => crate::i18n::gettext(locale, "After 15 minutes"),
+            Self::ThirtyMinutes => std::borrow::Cow::Borrowed("Após 30 minutos"),
             Self::OneHour => crate::i18n::gettext(locale, "After 1 hour"),
         }
     }
@@ -548,6 +560,9 @@ pub struct Settings {
     pub window_y: Option<f32>,
     /// Whether the window was maximized when it last closed.
     pub window_maximized: bool,
+    /// GBWhatsApp-inspired privacy, productivity, media, status, and appearance features.
+    #[serde(default)]
+    pub gb: crate::gb::GbSettings,
 }
 
 impl Default for Settings {
@@ -605,6 +620,7 @@ impl Default for Settings {
             window_x: None,
             window_y: None,
             window_maximized: false,
+            gb: crate::gb::GbSettings::default(),
         }
     }
 }

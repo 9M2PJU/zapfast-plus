@@ -1571,6 +1571,31 @@ pub fn bubble_shape(
     egui::Shape::Vec(shapes)
 }
 
+/// Variant of [`bubble_shape`] that honours a custom corner radius when `radius > 0.0`.
+pub fn bubble_shape_with_radius(
+    palette: &Palette,
+    rect: Rect,
+    fill: Color32,
+    tail: Option<Side>,
+    pixels_per_point: f32,
+    screen: egui::Rangef,
+    radius: f32,
+) -> egui::Shape {
+    if radius <= 0.0 {
+        return bubble_shape(palette, rect, fill, tail, pixels_per_point, screen);
+    }
+    let r = radius.round().clamp(2.0, 24.0) as u8;
+    let corners = CornerRadius::same(r);
+    let shadow = palette.bubble_shadow();
+    let edge = palette.raised_edge(fill);
+    let lift = vec2(0.0, -theme::RAISED_EDGE);
+    egui::Shape::Vec(vec![
+        egui::Shape::Rect(shadow.as_shape(rect, corners)),
+        egui::Shape::rect_filled(rect.translate(lift), corners, edge),
+        egui::Shape::rect_filled(rect, corners, fill),
+    ])
+}
+
 /// The text size Messages lays its balloons out for on the Mac: ChatKit's
 /// `CKUIBehaviorMac.balloonTextFont` is the 13 pt system font.
 pub const MESSAGES_TEXT_SIZE: f32 = 13.0;

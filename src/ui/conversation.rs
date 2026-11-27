@@ -10452,6 +10452,10 @@ fn frame_size(
     fit_picture(w, h, max_width, max_height)
 }
 
+fn sticker_should_animate(view_animate: bool, has_sticker_audio: bool, hovered: bool) -> bool {
+    view_animate && (has_sticker_audio || hovered)
+}
+
 /// Draws an image or sticker, using its preview until downloaded. Returns its width.
 fn picture(
     ui: &mut egui::Ui,
@@ -10473,8 +10477,6 @@ fn picture(
             &message.content,
             Content::Sticker { audio: Some(_), .. }
         );
-        let playing_sticker_audio = has_sticker_audio
-            && view.player.status(&message.id).state == crate::audio::State::Playing;
         // Phones often leave a sticker's animated flag out, so a downloaded
         // file that says it moves is played as well.
         let sticker = sticker.map(|animated| animated || crate::ui::picker::moves(ui.ctx(), path));
@@ -10491,11 +10493,13 @@ fn picture(
             let (rect, response) = ui.allocate_exact_size(size, sense);
             let mut unreadable = false;
             if ui.is_rect_visible(rect) {
+                // Audio stickers animate continuously by default in the chat;
+                // sound playback stays muted until the user clicks the sticker.
                 match animation::frame(
                     ui,
                     path,
                     rect,
-                    view.animate && (response.hovered() || playing_sticker_audio),
+                    sticker_should_animate(view.animate, has_sticker_audio, response.hovered()),
                 ) {
                     animation::Frame::Ready(texture) => {
                         ui.painter().image(
@@ -14239,6 +14243,15 @@ mod reaction_tests {
         let labels = message_menu_labels(crate::i18n::Locale::German);
         assert!(labels.iter().any(|label| label == "Markierung entfernen"));
         assert!(labels.iter().any(|label| label == "Markieren"));
+    }
+
+    #[test]
+    fn audio_stickers_animate_by_default_without_hover() {
+        assert!(sticker_should_animate(true, true, false));
+        assert!(sticker_should_animate(true, true, true));
+        assert!(!sticker_should_animate(false, true, false));
+        assert!(!sticker_should_animate(true, false, false));
+        assert!(sticker_should_animate(true, false, true));
     }
 }
 

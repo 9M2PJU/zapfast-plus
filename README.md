@@ -9,6 +9,11 @@
 <p align="center">
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Built_with-Rust-e01616" alt="Built with Rust"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-111114" alt="MIT license"></a>
+  <a href="https://discord.gg/8MnXbuKWaq"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2?logo=discord&logoColor=white" alt="Join Discord"></a>
+</p>
+
+<p align="center">
+  <a href="https://discord.gg/8MnXbuKWaq"><strong>Join the ZapFast Plus Discord Server</strong></a> for support, bug reports, release notes, and community discussions (EN / PT / ES).
 </p>
 
 ## About this fork
@@ -65,6 +70,10 @@ All extra controls live under the GB sections in Settings and in chat/message co
 - Bubble corner radius slider, message font scale multiplier, and monospace message toggle
 - Per-chat custom wallpaper overrides (color or local image)
 - Custom ZapFast Plus icon (black circular background, red message outline, red `+` mark)
+
+## Community
+
+Join the official **[ZapFast Plus Discord Server](https://discord.gg/8MnXbuKWaq)** to get help, report bugs, follow release changelogs, and chat with other users and contributors in English, Portuguese, or Spanish.
 
 ## Build and install on Linux
 

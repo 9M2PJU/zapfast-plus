@@ -16,6 +16,22 @@
   <a href="https://discord.gg/8MnXbuKWaq"><strong>Join the ZapFast Plus Discord Server</strong></a> for support, bug reports, release notes, and community discussions (EN / PT / ES).
 </p>
 
+## Install on Arch Linux
+
+```sh
+yay -S zapfast-plus-bin
+```
+
+Prebuilt release for `x86_64` and `aarch64`. Also on the AUR as
+`zapfast-plus` (builds the release tag from source) and `zapfast-plus-git`
+(development branch). Without an AUR helper:
+
+```sh
+git clone https://aur.archlinux.org/zapfast-plus-bin.git && cd zapfast-plus-bin && makepkg -si
+```
+
+Other platforms can use the [releases page](https://github.com/lucasapolinarioo/zapfast-plus/releases) or [build from source](#build-and-install-on-linux).
+
 ## About this fork
 
 ZapFast Plus is an unofficial personal fork of [crmne/zapfast](https://github.com/crmne/zapfast), written in Rust with [egui](https://www.egui.rs), [fastframe](https://fastframe.dev), and [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust). It is not affiliated with ZapFast upstream, WhatsApp, or Meta.
@@ -88,13 +104,9 @@ cargo build --release --locked
 
 ### Arch Linux (AUR)
 
-ZapFast Plus is packaged on the AUR:
-
-```sh
-yay -S zapfast-plus-bin   # prebuilt release (recommended)
-yay -S zapfast-plus       # builds the release tag from source
-yay -S zapfast-plus-git   # development branch
-```
+Packages: `zapfast-plus-bin` (prebuilt release, recommended), `zapfast-plus`
+(builds the release tag from source) and `zapfast-plus-git` (development
+branch).
 
 All three install the `zapfast` binary and share its state folder, so remove
 `zapfast`, `zapfast-bin` or `zapfast-git` first. The recipes live in

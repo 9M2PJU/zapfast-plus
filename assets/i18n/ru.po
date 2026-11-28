@@ -4148,3 +4148,45 @@ msgstr "Enter отправляет"
 
 #~ msgid "Next pinned message"
 #~ msgstr "Следующее закреплённое сообщение"
+#: src/ui/conversation.rs
+msgid "Copy caption"
+msgstr "Копировать подпись"
+
+#: src/ui/conversation.rs
+msgid "Copy excerpt…"
+msgstr "Копировать фрагмент…"
+
+#: src/ui/conversation.rs
+msgid "Translate message"
+msgstr "Перевести сообщение"
+
+#: src/ui/conversation.rs
+msgid "Remind in 15 min"
+msgstr "Напомнить через 15 мин"
+
+#: src/ui/conversation.rs
+msgid "Remind in 1 hour"
+msgstr "Напомнить через 1 час"
+
+#: src/ui/conversation.rs
+msgid "Remind tomorrow"
+msgstr "Напомнить завтра"
+
+#: src/ui/conversation.rs
+msgid "Enlarge sticker"
+msgstr "Увеличить стикер"
+
+#: src/ui/conversation.rs
+msgid "Save sticker (PNG)"
+msgstr "Сохранить стикер (PNG)"
+
+#: src/ui/conversation.rs
+msgid "Save sticker (WebP)"
+msgstr "Сохранить стикер (WebP)"
+#: src/settings.rs
+msgid "After 5 minutes"
+msgstr "Через 5 минут"
+
+#: src/settings.rs
+msgid "After 30 minutes"
+msgstr "Через 30 минут"

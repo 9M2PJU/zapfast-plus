@@ -251,7 +251,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                         18.0,
                         maker_color,
                         palette.text,
-                        "Criar figurinha (estática, animada ou vídeo)",
+                        "Create sticker (static, animated or video)",
                     )
                     .clicked()
                     {
@@ -259,9 +259,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                     }
                     ui.add_space(GAP);
                     let status_tip = if app.gb.statuses.is_empty() {
-                        "Status capturados".to_owned()
+                        "Captured statuses".to_owned()
                     } else {
-                        format!("Status capturados ({})", app.gb.statuses.len())
+                        format!("Captured statuses ({})", app.gb.statuses.len())
                     };
                     let status_color = if app.gb.statuses.iter().any(|s| !s.viewed) {
                         palette.accent
@@ -275,9 +275,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                     let ghost_on = app.settings.gb.ghost_mode;
                     let ghost_color = if ghost_on { palette.accent } else { palette.secondary };
                     let ghost_tip = if ghost_on {
-                        "Modo fantasma ativo (clique para desativar)"
+                        "Ghost mode on (click to turn off)"
                     } else {
-                        "Ativar Modo fantasma"
+                        "Turn on Ghost mode"
                     };
                     if theme::icon_button(ui, Icon::ShieldOff, 18.0, ghost_color, palette.text, ghost_tip).clicked() {
                         app.actions.push(Action::GbToggleGhostMode);
@@ -286,9 +286,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                     let blur_on = app.settings.gb.privacy_blur_mode;
                     let blur_color = if blur_on { palette.accent } else { palette.secondary };
                     let blur_tip = if blur_on {
-                        "Modo privacidade ativo (Ctrl+Shift+B)"
+                        "Privacy mode on (Ctrl+Shift+B)"
                     } else {
-                        "Ativar Modo privacidade de tela (Ctrl+Shift+B)"
+                        "Turn on screen privacy mode (Ctrl+Shift+B)"
                     };
                     if theme::icon_button(ui, Icon::EyeOff, 18.0, blur_color, palette.text, blur_tip).clicked() {
                         app.actions.push(Action::GbTogglePrivacyBlur);

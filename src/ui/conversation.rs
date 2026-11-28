@@ -840,7 +840,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                 ui,
                                 &palette,
                                 Some(Icon::Clock),
-                                "Agendar mensagem…",
+                                "Schedule message…",
                             ) {
                                 app.actions.push(Action::ShowDialog(Dialog::GbScheduleMessage(
                                     chat.id.clone(),
@@ -849,9 +849,9 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                             if !chat.is_group() && !chat.is_channel() {
                                 let watched = app.settings.gb.is_watching_online(&chat.id);
                                 let lbl = if watched {
-                                    "Parar alerta de online"
+                                    "Stop online alert"
                                 } else {
-                                    "Avisar quando ficar online"
+                                    "Alert when online"
                                 };
                                 if widgets::menu_item(ui, &palette, Some(Icon::Bell), lbl) {
                                     app.actions
@@ -862,7 +862,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                 ui,
                                 &palette,
                                 Some(Icon::Image),
-                                "Papel de parede desta conversa…",
+                                "Wallpaper for this chat…",
                             ) {
                                 app.actions.push(Action::ShowDialog(Dialog::GbChatWallpaper(
                                     chat.id.clone(),
@@ -872,7 +872,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                 ui,
                                 &palette,
                                 Some(Icon::Download),
-                                "Baixar todas as mídias",
+                                "Download all media",
                             ) {
                                 app.actions
                                     .push(Action::GbDownloadAllChatMedia(chat.id.clone()));
@@ -5806,7 +5806,7 @@ fn bubble_frame(
             {
                 theme::text(
                     ui,
-                    "Apagada pelo remetente (preservada)",
+                    "Deleted by sender (preserved)",
                     theme::medium(11.0),
                     palette.danger,
                 );
@@ -5822,10 +5822,10 @@ fn bubble_frame(
                     .inner_margin(Margin::symmetric(8, 5))
                     .show(ui, |ui| match tr {
                         crate::gb::TranslationState::Loading => {
-                            theme::text(ui, "Traduzindo…", theme::regular(12.0), palette.secondary);
+                            theme::text(ui, "Translating…", theme::regular(12.0), palette.secondary);
                         }
                         crate::gb::TranslationState::Ready(translated) => {
-                            theme::text(ui, "Tradução", theme::semibold(11.0), palette.accent);
+                            theme::text(ui, "Translation", theme::semibold(11.0), palette.accent);
                             theme::text(
                                 ui,
                                 translated,
@@ -7191,6 +7191,15 @@ fn message_menu_labels(locale: crate::i18n::Locale) -> Vec<String> {
         gettext(locale, "Open in the viewer"),
         gettext(locale, "Select"),
         gettext(locale, "Copy text"),
+        gettext(locale, "Copy caption"),
+        gettext(locale, "Copy excerpt…"),
+        gettext(locale, "Translate message"),
+        gettext(locale, "Remind in 15 min"),
+        gettext(locale, "Remind in 1 hour"),
+        gettext(locale, "Remind tomorrow"),
+        gettext(locale, "Enlarge sticker"),
+        gettext(locale, "Save sticker (PNG)"),
+        gettext(locale, "Save sticker (WebP)"),
         gettext(locale, "Edit"),
         gettext(locale, "Delete for everyone"),
         gettext(locale, "Delete for me"),
@@ -7673,19 +7682,29 @@ fn context_menu(
             Content::Image { .. } | Content::Video { .. } | Content::Document { .. }
         );
         let copy_label = if is_caption {
-            std::borrow::Cow::Borrowed("Copiar legenda")
+            crate::i18n::gettext(view.locale, "Copy caption")
         } else {
             crate::i18n::gettext(view.locale, "Copy text")
         };
         if widgets::menu_item(ui, &palette, Some(Icon::Copy), copy_label.as_ref()) {
             actions.push(Action::CopyText(plain.clone()));
         }
-        if widgets::menu_item(ui, &palette, Some(Icon::FileText), "Copiar trecho…") {
+        if widgets::menu_item(
+            ui,
+            &palette,
+            Some(Icon::FileText),
+            &crate::i18n::gettext(view.locale, "Copy excerpt…"),
+        ) {
             actions.push(Action::ShowDialog(Dialog::GbSelectText(plain.clone())));
         }
         if view.gb_translator_enabled
             && !plain.trim().is_empty()
-            && widgets::menu_item(ui, &palette, Some(Icon::Info), "Traduzir mensagem")
+            && widgets::menu_item(
+                ui,
+                &palette,
+                Some(Icon::Info),
+                &crate::i18n::gettext(view.locale, "Translate message"),
+            )
         {
             actions.push(Action::GbTranslateMessage {
                 chat: chat.clone(),
@@ -7698,11 +7717,12 @@ fn context_menu(
         let preview = copyable_text(&message.content)
             .unwrap_or_else(|| message.content.summary());
         for (label, secs) in [
-            ("Lembrar em 15 min", 15 * 60),
-            ("Lembrar em 1 hora", 60 * 60),
-            ("Lembrar amanhã", 24 * 60 * 60),
+            ("Remind in 15 min", 15 * 60),
+            ("Remind in 1 hour", 60 * 60),
+            ("Remind tomorrow", 24 * 60 * 60),
         ] {
-            if widgets::menu_item(ui, &palette, Some(Icon::Clock), label) {
+            let label = crate::i18n::gettext(view.locale, label);
+            if widgets::menu_item(ui, &palette, Some(Icon::Clock), &label) {
                 actions.push(Action::GbAddReminder {
                     chat: chat.clone(),
                     message_id: message.id.clone(),
@@ -7764,7 +7784,12 @@ fn context_menu(
         && let Some(path) = &media.path
     {
         if audio.is_some()
-            && widgets::menu_item(ui, &palette, Some(Icon::Sticker), "Ampliar figurinha")
+            && widgets::menu_item(
+                ui,
+                &palette,
+                Some(Icon::Sticker),
+                &crate::i18n::gettext(view.locale, "Enlarge sticker"),
+            )
         {
             actions.push(Action::PreviewSticker(path.clone()));
         }
@@ -7777,13 +7802,23 @@ fn context_menu(
             ) {
                 actions.push(Action::SaveSticker(path.clone()));
             }
-            if widgets::menu_item(ui, &palette, Some(Icon::Download), "Salvar figurinha (PNG)") {
+            if widgets::menu_item(
+                ui,
+                &palette,
+                Some(Icon::Download),
+                &crate::i18n::gettext(view.locale, "Save sticker (PNG)"),
+            ) {
                 actions.push(Action::GbExportSticker {
                     path: path.clone(),
                     as_png: true,
                 });
             }
-            if widgets::menu_item(ui, &palette, Some(Icon::Download), "Salvar figurinha (WebP)") {
+            if widgets::menu_item(
+                ui,
+                &palette,
+                Some(Icon::Download),
+                &crate::i18n::gettext(view.locale, "Save sticker (WebP)"),
+            ) {
                 actions.push(Action::GbExportSticker {
                     path: path.clone(),
                     as_png: false,
@@ -8431,7 +8466,7 @@ fn content(
                     view,
                     message,
                     media,
-                    "Foto de visualização única",
+                    "View-once photo",
                     &detail,
                     width,
                     actions,
@@ -8504,7 +8539,7 @@ fn content(
                     view,
                     message,
                     media,
-                    "Vídeo de visualização única",
+                    "View-once video",
                     &parts.join(" · "),
                     width,
                     actions,
@@ -8554,7 +8589,7 @@ fn content(
                     view,
                     message,
                     media,
-                    "Áudio de visualização única",
+                    "View-once audio",
                     &parts.join(" · "),
                     width,
                     actions,
@@ -8950,7 +8985,7 @@ fn content(
                         {
                             theme::text(
                                 ui,
-                                "Para receber mídias de visualização única ao vivo no PC, ative o modo Android em Configurações > GB e refaça o pareamento.",
+                                "To receive view-once media live on your computer, turn on Android mode in Settings > GB and pair again.",
                                 theme::regular(11.5),
                                 palette.dim,
                             );
@@ -10964,8 +10999,8 @@ fn sticker_audio_control(
     }
     let tooltip = match &audio.state {
         MediaState::Failed(error) => error.as_str(),
-        _ if playing => "Pausar áudio da figurinha",
-        _ => "Tocar áudio da figurinha",
+        _ if playing => "Pause sticker audio",
+        _ => "Play sticker audio",
     };
     response.on_hover_text(tooltip);
 }
@@ -11771,13 +11806,13 @@ fn view_once_badge_bar(
                 theme::icon(ui, Icon::ViewOnce, 12.0, palette.accent);
                 theme::text(
                     ui,
-                    "Visualização única",
+                    "View once",
                     theme::medium(11.0),
                     palette.accent,
                 );
             });
         if let Some(path) = &media.path
-            && theme::soft_button(ui, &palette, Some(Icon::Download), "Salvar", false).clicked()
+            && theme::soft_button(ui, &palette, Some(Icon::Download), "Save", false).clicked()
         {
             actions.push(Action::SaveAttachmentAs {
                 path: path.clone(),
@@ -11811,10 +11846,10 @@ fn view_once_masked_card(
 ) {
     let palette = view.palette;
     let subtitle = match (&media.path, &media.state) {
-        (_, MediaState::Downloading) => "Baixando e descriptografando…".to_owned(),
-        (None, MediaState::Failed(_)) => "Falha ao baixar · Clique para tentar novamente".to_owned(),
-        _ if detail.is_empty() => "Clique para revelar".to_owned(),
-        _ => format!("Clique para revelar · {detail}"),
+        (_, MediaState::Downloading) => "Downloading and decrypting…".to_owned(),
+        (None, MediaState::Failed(_)) => "Download failed · Click to try again".to_owned(),
+        _ if detail.is_empty() => "Click to reveal".to_owned(),
+        _ => format!("Click to reveal · {detail}"),
     };
     let response = Frame::new()
         .fill(palette.window.gamma_multiply(0.35))
@@ -14096,9 +14131,9 @@ mod reaction_tests {
                 pinned: false,
             }
         };
-        let photo = |path: Option<PathBuf>, state| {
+        let photo = |path: Option<PathBuf>, caption: Option<String>, state| {
             row(Content::Image {
-                caption: None,
+                caption,
                 media: media("image/jpeg", path, state),
                 motion: None,
             })
@@ -14109,9 +14144,9 @@ mod reaction_tests {
                 marks: Marks { starred: true },
                 pinned: true,
             },
-            photo(path.clone(), Idle),
-            photo(None, Idle),
-            photo(None, Downloading),
+            photo(path.clone(), None, Idle),
+            photo(None, Some("look at this".into()), Idle),
+            photo(None, None, Downloading),
             row(Content::Video {
                 caption: None,
                 media: media("video/mp4", path.clone(), Idle),
@@ -14123,6 +14158,17 @@ mod reaction_tests {
                 media: media("image/webp", path, Idle),
                 animated: false,
                 audio: None,
+            }),
+            row(Content::Sticker {
+                media: media("image/webp", None, Idle),
+                animated: false,
+                audio: Some(crate::model::StickerAudio {
+                    path: None,
+                    mime: "audio/ogg; codecs=opus".into(),
+                    seconds: Some(2),
+                    size: 1,
+                    state: Idle,
+                }),
             }),
         ]
     }

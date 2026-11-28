@@ -1327,9 +1327,9 @@ fn sticker_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     );
     ui.horizontal(|ui| {
         let sync_label = if app.sticker_syncing {
-            "Sincronizando figurinhas..."
+            "Syncing stickers..."
         } else {
-            "Sincronizar figurinhas"
+            "Sync stickers"
         };
         if app.sticker_syncing {
             theme::spinner(ui, 14.0, palette.accent);
@@ -1345,15 +1345,15 @@ fn sticker_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
             sync_label,
             false,
         )
-        .on_hover_text("Re-sincroniza todas as suas figurinhas favoritas e recentes do celular")
+        .on_hover_text("Re-syncs all your favorite and recent stickers from your phone")
         .clicked()
             && !app.sticker_syncing
         {
             app.actions.push(Action::SyncStickers);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if theme::soft_button(ui, palette, Some(Icon::Sticker), "Criar figurinha", false)
-                .on_hover_text("Criar figurinha estática, animada ou de vídeo")
+            if theme::soft_button(ui, palette, Some(Icon::Sticker), "Create sticker", false)
+                .on_hover_text("Create a static, animated or video sticker")
                 .clicked()
             {
                 app.actions.push(Action::OpenStickerMaker);
@@ -1586,7 +1586,7 @@ fn add_page(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
                 ui,
                 palette,
                 Some(Icon::Sticker),
-                "Criar figurinha (imagem, GIF ou vídeo)…",
+                "Create sticker (image, GIF or video)…",
                 false,
             )
             .clicked()

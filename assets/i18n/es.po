@@ -4123,3 +4123,45 @@ msgstr "Intro envía"
 
 #~ msgid "Next pinned message"
 #~ msgstr "Siguiente mensaje fijado"
+#: src/ui/conversation.rs
+msgid "Copy caption"
+msgstr "Copiar leyenda"
+
+#: src/ui/conversation.rs
+msgid "Copy excerpt…"
+msgstr "Copiar fragmento…"
+
+#: src/ui/conversation.rs
+msgid "Translate message"
+msgstr "Traducir mensaje"
+
+#: src/ui/conversation.rs
+msgid "Remind in 15 min"
+msgstr "Recordar en 15 min"
+
+#: src/ui/conversation.rs
+msgid "Remind in 1 hour"
+msgstr "Recordar en 1 hora"
+
+#: src/ui/conversation.rs
+msgid "Remind tomorrow"
+msgstr "Recordar mañana"
+
+#: src/ui/conversation.rs
+msgid "Enlarge sticker"
+msgstr "Ampliar pegatina"
+
+#: src/ui/conversation.rs
+msgid "Save sticker (PNG)"
+msgstr "Guardar pegatina (PNG)"
+
+#: src/ui/conversation.rs
+msgid "Save sticker (WebP)"
+msgstr "Guardar pegatina (WebP)"
+#: src/settings.rs
+msgid "After 5 minutes"
+msgstr "Después de 5 minutos"
+
+#: src/settings.rs
+msgid "After 30 minutes"
+msgstr "Después de 30 minutos"

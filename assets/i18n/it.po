@@ -4124,3 +4124,45 @@ msgstr "Invio invia"
 
 #~ msgid "Next pinned message"
 #~ msgstr "Messaggio fissato successivo"
+#: src/ui/conversation.rs
+msgid "Copy caption"
+msgstr "Copia didascalia"
+
+#: src/ui/conversation.rs
+msgid "Copy excerpt…"
+msgstr "Copia estratto…"
+
+#: src/ui/conversation.rs
+msgid "Translate message"
+msgstr "Traduci messaggio"
+
+#: src/ui/conversation.rs
+msgid "Remind in 15 min"
+msgstr "Promemoria tra 15 min"
+
+#: src/ui/conversation.rs
+msgid "Remind in 1 hour"
+msgstr "Promemoria tra 1 ora"
+
+#: src/ui/conversation.rs
+msgid "Remind tomorrow"
+msgstr "Promemoria domani"
+
+#: src/ui/conversation.rs
+msgid "Enlarge sticker"
+msgstr "Ingrandisci sticker"
+
+#: src/ui/conversation.rs
+msgid "Save sticker (PNG)"
+msgstr "Salva sticker (PNG)"
+
+#: src/ui/conversation.rs
+msgid "Save sticker (WebP)"
+msgstr "Salva sticker (WebP)"
+#: src/settings.rs
+msgid "After 5 minutes"
+msgstr "Dopo 5 minuti"
+
+#: src/settings.rs
+msgid "After 30 minutes"
+msgstr "Dopo 30 minuti"

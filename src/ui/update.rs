@@ -54,7 +54,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .inner_margin(Margin::same(24))
         .shadow(palette.modal_shadow());
 
-    egui::Window::new("Nova atualização disponível")
+    egui::Window::new("New update available")
         .id(egui::Id::new("zapfast-update"))
         .order(egui::Order::Foreground)
         .title_bar(false)
@@ -83,7 +83,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 ui.vertical(|ui| {
                     theme::text(
                         ui,
-                        "Nova atualização disponível",
+                        "New update available",
                         theme::bold(19.0),
                         palette.text,
                     );
@@ -106,7 +106,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             18.0,
                             palette.secondary,
                             palette.text,
-                            "Fechar atualização",
+                            "Close update",
                         )
                         .clicked()
                     {
@@ -125,7 +125,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     ui.set_width(ui.available_width());
                     theme::text(
                         ui,
-                        format!("Sistema detectado: {platform}"),
+                        format!("Detected system: {platform}"),
                         theme::medium(12.5),
                         palette.text,
                     );
@@ -133,7 +133,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "Seu login, conversas, figurinhas e configurações serão mantidos automaticamente após a atualização.",
+                                "Your login, chats, stickers and settings will be kept automatically after the update.",
                             )
                             .font(theme::regular(12.5))
                             .color(palette.secondary),
@@ -144,7 +144,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
             ui.add_space(16.0);
             let mut primary_action: Option<(String, Action)> = None;
-            let mut release_link = "Ver notas da release".to_owned();
+            let mut release_link = "View release notes".to_owned();
 
             let distro_ready = app.update_distro_prepared.is_some();
             match &app.update_download {
@@ -153,9 +153,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     theme::text(
                         ui,
                         if checking {
-                            "Verificando integridade SHA-256..."
+                            "Verifying SHA-256 integrity..."
                         } else {
-                            "Baixando atualização automaticamente..."
+                            "Downloading update automatically..."
                         },
                         theme::medium(14.0),
                         palette.text,
@@ -171,7 +171,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         theme::text(
                             ui,
                             format!(
-                                "{:.1} de {:.1} MB",
+                                "{:.1} of {:.1} MB",
                                 *received as f64 / 1_000_000.0,
                                 *total as f64 / 1_000_000.0
                             ),
@@ -185,7 +185,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 DownloadState::Ready(_) => {
                     theme::text(
                         ui,
-                        "Atualização pronta para instalar",
+                        "Update ready to install",
                         theme::semibold(14.0),
                         palette.text,
                     );
@@ -193,7 +193,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "O ZapFast Plus vai reiniciar rapidamente para aplicar a versão nova e reconectar automaticamente.",
+                                "ZapFast Plus will restart briefly to apply the new version and reconnect automatically.",
                             )
                             .font(theme::regular(13.5))
                             .color(palette.secondary),
@@ -201,7 +201,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         .wrap(),
                     );
                     primary_action = Some((
-                        "Reiniciar e instalar".to_owned(),
+                        "Restart and install".to_owned(),
                         Action::InstallUpdate,
                     ));
                 }
@@ -210,7 +210,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         theme::spinner(ui, 16.0, palette.accent);
                         theme::text(
                             ui,
-                            "Instalando atualização e reiniciando...",
+                            "Installing update and restarting...",
                             theme::medium(14.0),
                             palette.text,
                         );
@@ -224,12 +224,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     if distro_ready {
                         theme::text(
                             ui,
-                            "Pacote verificado e pronto para instalar.",
+                            "Package verified and ready to install.",
                             theme::semibold(14.0),
                             palette.text,
                         );
                         primary_action = Some((
-                            "Instalar e reiniciar".to_owned(),
+                            "Install and restart".to_owned(),
                             Action::InstallUpdate,
                         ));
                     } else if app.update_support.is_none() && app.update_distro_plan.is_none() {
@@ -237,7 +237,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             theme::spinner(ui, 16.0, palette.accent);
                             theme::text(
                                 ui,
-                                "Detectando sistema operacional e método de instalação...",
+                                "Detecting operating system and install method...",
                                 theme::regular(13.5),
                                 palette.secondary,
                             );
@@ -246,7 +246,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
-                                    "Deseja baixar e instalar a versão nova agora?",
+                                    "Download and install the new version now?",
                                 )
                                 .font(theme::regular(14.0))
                                 .color(palette.text),
@@ -254,9 +254,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             .wrap(),
                         );
                         let label = if matches!(app.update_download, DownloadState::Failed(_)) {
-                            "Tentar baixar novamente"
+                            "Try downloading again"
                         } else {
-                            "Baixar e instalar"
+                            "Download and install"
                         };
                         primary_action = Some((
                             label.to_owned(),
@@ -266,7 +266,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         if let Some(Err(reason)) = &app.update_support {
                             message(ui, reason, palette.secondary);
                         }
-                        release_link = "Baixar no GitHub".to_owned();
+                        release_link = "Download on GitHub".to_owned();
                     }
                 }
             }
@@ -292,7 +292,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     }
                     if !busy {
                         ui.add_space(6.0);
-                        if theme::soft_button(ui, &palette, None, "Agora não", false).clicked() {
+                        if theme::soft_button(ui, &palette, None, "Not now", false).clicked() {
                             close = true;
                         }
                     }

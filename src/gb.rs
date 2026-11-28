@@ -135,16 +135,16 @@ impl ViewOncePairingProfile {
     pub const fn hint(self) -> &'static str {
         match self {
             Self::AndroidBaileys => {
-                "Perfil Baileys Android 13 (Platform::ANDROID sem web_info, passive_login=true, QR tipo 9). Recomendado para WhatsApp pessoal."
+                "Baileys Android 13 profile (Platform::ANDROID without web_info, passive_login=true, QR type 9). Recommended for personal WhatsApp."
             }
             Self::AndroidWeb => {
-                "Perfil híbrido Android + Chrome (Platform::ANDROID com web_info, passive_login=true, QR tipo 1). Alternativa para WhatsApp pessoal."
+                "Hybrid Android + Chrome profile (Platform::ANDROID with web_info, passive_login=true, QR type 1). Alternative for personal WhatsApp."
             }
             Self::Ios => {
-                "Perfil híbrido iOS + Chrome (Platform::IOS com web_info, passive_login=true, QR tipo 1). Alternativa para conta pessoal em iPhone."
+                "Hybrid iOS + Chrome profile (Platform::IOS with web_info, passive_login=true, QR type 1). Alternative for a personal account on iPhone."
             }
             Self::Business => {
-                "Perfil WhatsApp Business (Platform::SMB_ANDROID com web_info, QR tipo 1). Use quando o celular principal roda WhatsApp Business."
+                "WhatsApp Business profile (Platform::SMB_ANDROID with web_info, QR type 1). Use it when the main phone runs WhatsApp Business."
             }
         }
     }
@@ -509,12 +509,12 @@ impl Default for GbSettings {
             auto_reply_rules: Vec::new(),
             quick_replies: vec![
                 QuickReply {
-                    shortcut: "/oi".into(),
-                    text: "Olá! Já já te respondo.".into(),
+                    shortcut: "/hi".into(),
+                    text: "Hi! I will get back to you shortly.".into(),
                 },
                 QuickReply {
-                    shortcut: "/ocupado".into(),
-                    text: "Estou ocupado agora, te retorno assim que puder.".into(),
+                    shortcut: "/busy".into(),
+                    text: "I am busy right now, I will get back to you as soon as I can.".into(),
                 },
             ],
             translator_enabled: true,
@@ -898,7 +898,7 @@ pub const TRANSLATE_LANGS: &[(&str, &str)] = &[
 pub fn translate_text_sync(text: &str, target_lang: &str) -> Result<String, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Err("Texto vazio".into());
+        return Err("Empty text".into());
     }
     let encoded = percent_encode(trimmed);
     let url = format!(
@@ -909,11 +909,11 @@ pub fn translate_text_sync(text: &str, target_lang: &str) -> Result<String, Stri
         .get(&url)
         .header("User-Agent", "Mozilla/5.0")
         .call()
-        .map_err(|e| format!("Falha ao traduzir: {e}"))?
+        .map_err(|e| format!("Translation failed: {e}"))?
         .body_mut()
         .read_to_string()
-        .map_err(|e| format!("Resposta inválida: {e}"))?;
-    parse_gtx_translation(&body).ok_or_else(|| "Não foi possível interpretar a tradução".into())
+        .map_err(|e| format!("Invalid response: {e}"))?;
+    parse_gtx_translation(&body).ok_or_else(|| "Could not parse the translation".into())
 }
 
 fn percent_encode(input: &str) -> String {
@@ -967,7 +967,7 @@ pub fn export_sticker_file(
     dest_dir: &Path,
     as_png: bool,
 ) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(dest_dir).map_err(|e| format!("Não foi possível criar pasta: {e}"))?;
+    std::fs::create_dir_all(dest_dir).map_err(|e| format!("Could not create the folder: {e}"))?;
     let stem = source
         .file_stem()
         .and_then(|s| s.to_str())
@@ -975,10 +975,10 @@ pub fn export_sticker_file(
     let ts = crate::util::now();
     if as_png {
         let img = image::open(source)
-            .map_err(|e| format!("Não foi possível decodificar figurinha: {e}"))?;
+            .map_err(|e| format!("Could not decode the sticker: {e}"))?;
         let dest = dest_dir.join(format!("sticker-{stem}-{ts}.png"));
         img.save_with_format(&dest, image::ImageFormat::Png)
-            .map_err(|e| format!("Erro ao salvar PNG: {e}"))?;
+            .map_err(|e| format!("Could not save the PNG: {e}"))?;
         Ok(dest)
     } else {
         let ext = source
@@ -986,7 +986,7 @@ pub fn export_sticker_file(
             .and_then(|s| s.to_str())
             .unwrap_or("webp");
         let dest = dest_dir.join(format!("sticker-{stem}-{ts}.{ext}"));
-        std::fs::copy(source, &dest).map_err(|e| format!("Erro ao copiar figurinha: {e}"))?;
+        std::fs::copy(source, &dest).map_err(|e| format!("Could not copy the sticker: {e}"))?;
         Ok(dest)
     }
 }
@@ -996,11 +996,11 @@ pub fn save_status_media(entry: &StatusEntry, dest_dir: &Path) -> Result<PathBuf
     let source = entry
         .media_path
         .as_ref()
-        .ok_or_else(|| "Este status ainda não tem mídia baixada".to_owned())?;
+        .ok_or_else(|| "This status has no downloaded media yet".to_owned())?;
     if !source.exists() {
-        return Err("Arquivo de mídia do status não encontrado".into());
+        return Err("Status media file not found".into());
     }
-    std::fs::create_dir_all(dest_dir).map_err(|e| format!("Erro ao criar pasta: {e}"))?;
+    std::fs::create_dir_all(dest_dir).map_err(|e| format!("Could not create the folder: {e}"))?;
     let ext = source
         .extension()
         .and_then(|e| e.to_str())
@@ -1018,7 +1018,7 @@ pub fn save_status_media(entry: &StatusEntry, dest_dir: &Path) -> Result<PathBuf
         .take(24)
         .collect();
     let dest = dest_dir.join(format!("status-{safe_sender}-{}.{ext}", entry.timestamp));
-    std::fs::copy(source, &dest).map_err(|e| format!("Erro ao salvar status: {e}"))?;
+    std::fs::copy(source, &dest).map_err(|e| format!("Could not save the status: {e}"))?;
     Ok(dest)
 }
 
@@ -1038,7 +1038,7 @@ pub fn export_chat_media(
         "ZapFast-Media-{}",
         if safe_name.is_empty() { "chat" } else { &safe_name }
     ));
-    std::fs::create_dir_all(&folder).map_err(|e| format!("Erro ao criar pasta: {e}"))?;
+    std::fs::create_dir_all(&folder).map_err(|e| format!("Could not create the folder: {e}"))?;
 
     let mut copied = 0usize;
     let mut missing = Vec::new();

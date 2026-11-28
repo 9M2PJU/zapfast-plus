@@ -3871,3 +3871,45 @@ msgstr ""
 #: src/a11y.rs:362
 msgid "not sent"
 msgstr ""
+#: src/ui/conversation.rs
+msgid "Copy caption"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Copy excerpt…"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Translate message"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Remind in 15 min"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Remind in 1 hour"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Remind tomorrow"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Enlarge sticker"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Save sticker (PNG)"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Save sticker (WebP)"
+msgstr ""
+#: src/settings.rs
+msgid "After 5 minutes"
+msgstr ""
+
+#: src/settings.rs
+msgid "After 30 minutes"
+msgstr ""

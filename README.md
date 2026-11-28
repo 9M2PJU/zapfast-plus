@@ -86,6 +86,21 @@ cargo build --release --locked
 
 `packaging/install-user.sh` installs the binary to `~/.local/bin/zapfast`, the icon to `~/.local/share/icons/hicolor/scalable/apps/zapfast.svg`, and the launcher entry (`ZapFast Plus`) to `~/.local/share/applications/zapfast.desktop`.
 
+### Arch Linux (AUR)
+
+ZapFast Plus is packaged on the AUR:
+
+```sh
+yay -S zapfast-plus-bin   # prebuilt release (recommended)
+yay -S zapfast-plus       # builds the release tag from source
+yay -S zapfast-plus-git   # development branch
+```
+
+All three install the `zapfast` binary and share its state folder, so remove
+`zapfast`, `zapfast-bin` or `zapfast-git` first. The recipes live in
+[`packaging/arch-plus/`](packaging/arch-plus/), with update and publish steps in
+its [README](packaging/arch-plus/README.md).
+
 To preview the interface without linking an account:
 
 ```sh

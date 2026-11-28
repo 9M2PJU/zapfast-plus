@@ -45,14 +45,20 @@ All extra controls live under the GB sections in Settings and in chat/message co
 - Option to hide call buttons from the chat header
 - Message reminders (15 minutes, 1 hour, or tomorrow) with desktop notifications and in-app banners
 
-### Media, audio, and status
+### Media, audio, stickers, and status
 - Built-in status viewer with anonymous viewing and one-click media download
 - Bulk export of downloaded media from the open conversation (automatically queues missing items for download)
 - Custom voice playback speeds (`1x`, `1.25x`, `1.5x`, `1.75x`, `2x`, `2.5x`)
+- Full WhatsApp audio sticker support (`audio_sticker_message` and `StickerMessage.audio`), including automatic startup backfill of older archived `Unsupported: message` rows, continuous default animation in chats, and click-to-play audio
+- All animated stickers (regular animated WebP, Lottie, and audio stickers) play continuously by default in conversations instead of staying static until hovered
+- Built-in sticker creator accessible from the bottom-left navigation rail (and the sticker picker): supports static images (PNG, JPG, WebP), animated images (GIF, animated WebP), and video clips (MP4, WebM, MOV, MKV) with interactive square cropping, video trim controls, live preview, and a direct "Adicionar ao WhatsApp" button that uploads and syncs the sticker into your WhatsApp favorites
+- Full automatic sticker synchronization on login / QR scan (favorites via `RegularLow` AppState snapshot replay plus recent and chat stickers), along with a manual "Sincronizar figurinhas" button in the sticker menu to force a fresh resync at any time
 - Save stickers directly as PNG or original WebP from the context menu
 - High-quality JPEG (quality 98) when converting PNG, WebP, or clipboard images (original JPEGs are already sent without recompression)
 
-### Interface and branding
+### Interface, updates, and branding
+- Default AMOLED Crimson theme with pure black backgrounds (`#000000`), white text and inactive sidebar icons, crimson active controls and accents, and a full-colour black-and-red taskbar/tray icon
+- Automatic update modal with a blurred fullscreen backdrop whenever a new GitHub release is published: detects the user's OS and Linux distribution/package format (Windows MSI/ZIP, macOS Universal DMG, Linux AppImage, `.deb`, `.rpm`, Flatpak, or local binary), verifies SHA-256 checksums, downloads and installs the new release in one click, and restarts while preserving the user's login, chats, stickers, and settings
 - Optional GB-style top filter tabs (Chats, Unread, Groups, Favorites) with unread counters
 - Unlimited local pinned chats (persisted locally beyond WhatsApp's 3-pin sync limit)
 - Contact online alert notifications

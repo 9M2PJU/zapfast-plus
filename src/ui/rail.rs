@@ -192,7 +192,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
         .into_iter()
         .filter(|destination| destination.offered(app))
         .collect();
-        let foot = (bottom.len() + 3) as f32 * (PLATE + GAP) + GAP + AVATAR + GAP;
+        let foot = (bottom.len() + 4) as f32 * (PLATE + GAP) + GAP + AVATAR + GAP;
         let minimum = 2.0 * CELL
             + foot
             + if hidden {
@@ -236,9 +236,28 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                 }
                 let rest = (ui.available_height() - foot).max(0.0);
                 ui.add_space(rest);
-                // Quick GB controls: Status viewer, Ghost Mode, Privacy Blur.
+                // Quick GB controls: Sticker Maker, Status viewer, Ghost Mode, Privacy Blur.
                 ui.add_space(GAP);
                 ui.vertical_centered(|ui| {
+                    let maker_open = matches!(app.dialog, Some(crate::model::Dialog::StickerMaker));
+                    let maker_color = if maker_open {
+                        palette.accent
+                    } else {
+                        palette.secondary
+                    };
+                    if theme::icon_button(
+                        ui,
+                        Icon::Sticker,
+                        18.0,
+                        maker_color,
+                        palette.text,
+                        "Criar figurinha (estática, animada ou vídeo)",
+                    )
+                    .clicked()
+                    {
+                        app.actions.push(Action::OpenStickerMaker);
+                    }
+                    ui.add_space(GAP);
                     let status_tip = if app.gb.statuses.is_empty() {
                         "Status capturados".to_owned()
                     } else {

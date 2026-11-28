@@ -3939,13 +3939,21 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 let (photo, _) = sample_files(app);
                 let crop = crate::model::StickerCrop::centered(900, 1200).resized(620, 900, 1200);
                 app.sticker_draft = Some(crate::model::StickerDraft {
+                    preview: photo.clone(),
                     source: photo,
+                    kind: crate::model::StickerSourceKind::Static,
                     width: 900,
                     height: 1200,
+                    duration_secs: None,
+                    trim_start: 0.0,
+                    trim_duration: 5.0,
                     transparent: false,
                     crop: crop.moved(0, 130, 900, 1200),
                     keep_transparent: false,
                     emojis: "🌅 🌊".into(),
+                    converting: false,
+                    error: None,
+                    created: None,
                 });
                 app.dialog = Some(Dialog::StickerMaker);
             }

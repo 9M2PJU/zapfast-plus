@@ -687,6 +687,39 @@ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
     Some(Decoded { frames })
 }
 
+/// Decodes up to `max_frames` RGBA frames and delays (in ms) from an H.264 MP4
+/// buffer in memory, along with its dimensions and total duration in seconds.
+pub(crate) fn decode_mp4_rgba(
+    bytes: &[u8],
+    max_frames: usize,
+) -> Option<(u32, u32, f32, Vec<(image::RgbaImage, u32)>)> {
+    let size = bytes.len() as u64;
+    let mp4 = mp4::Mp4Reader::read_header(std::io::Cursor::new(bytes), size).ok()?;
+    let track = mp4
+        .tracks()
+        .values()
+        .find(|track| track.track_type().ok() == Some(mp4::TrackType::Video))?;
+    let (width, height) = (u32::from(track.width()), u32::from(track.height()));
+    let duration_secs = mp4.duration().as_secs_f32();
+    let decoded = decode_mp4_from(std::io::Cursor::new(bytes), size, max_frames)?;
+    let mut frames = Vec::with_capacity(decoded.frames.len());
+    for (img, delay) in decoded.frames {
+        let [w, h] = img.size;
+        let raw: Vec<u8> = img
+            .pixels
+            .iter()
+            .flat_map(|p| p.to_srgba_unmultiplied())
+            .collect();
+        if let Some(rgba) = image::RgbaImage::from_raw(w as u32, h as u32, raw) {
+            frames.push((rgba, delay.as_millis().clamp(16, 1000) as u32));
+        }
+    }
+    if frames.is_empty() {
+        return None;
+    }
+    Some((width, height, duration_secs, frames))
+}
+
 /// What an MP4 says about itself, with a picture from its start: what the
 /// message sending it carries, so it shows as a video before it is downloaded.
 pub(crate) struct Poster {

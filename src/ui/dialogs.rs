@@ -57,7 +57,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
                 Dialog::ConfirmRemoveStickerPack { .. } => 380.0,
                 Dialog::StickerPack => 420.0,
-                Dialog::StickerMaker => 400.0,
+                Dialog::StickerMaker => 460.0,
                 Dialog::Forward { .. } => {
                     let width = ui.ctx().content_rect().width();
                     (width * 0.6)
@@ -1332,24 +1332,215 @@ fn sticker_pack(app: &mut App, ui: &mut egui::Ui) {
 /// Height of the sticker maker's picture area.
 const MAKER_VIEW: f32 = 300.0;
 
-/// Crops a chosen picture into a sticker: drag the square to move it, use the
-/// slider to size it, and tag it with emojis before adding or sending it.
+/// Full sticker creator: pick a static image, animated GIF/WebP, or video,
+/// adjust square crop (and trim range for videos), generate the 512x512 WebP,
+/// preview it live, and add it directly to the user's WhatsApp favorites.
 fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
+    use crate::model::StickerSourceKind;
     let palette = app.palette;
-    let locale = app.locale;
-    title(ui, app, &crate::i18n::gettext(locale, "Make a sticker"));
+    title(ui, app, "Criar figurinha");
+
+    // Mode / file-picker bar always accessible at the top.
+    let active_kind = app.sticker_draft.as_ref().map(|d| d.kind);
+    ui.horizontal(|ui| {
+        if theme::soft_button(
+            ui,
+            &palette,
+            Some(Icon::Image),
+            "Estática",
+            active_kind == Some(StickerSourceKind::Static),
+        )
+        .on_hover_text("Escolher PNG, JPG ou WebP estático")
+        .clicked()
+        {
+            app.actions
+                .push(Action::PickStickerSource(StickerSourceKind::Static));
+        }
+        if theme::soft_button(
+            ui,
+            &palette,
+            Some(Icon::Gif),
+            "Animada",
+            active_kind == Some(StickerSourceKind::Animated),
+        )
+        .on_hover_text("Escolher GIF ou WebP animado")
+        .clicked()
+        {
+            app.actions
+                .push(Action::PickStickerSource(StickerSourceKind::Animated));
+        }
+        if theme::soft_button(
+            ui,
+            &palette,
+            Some(Icon::Play),
+            "Vídeo",
+            active_kind == Some(StickerSourceKind::Video),
+        )
+        .on_hover_text("Escolher vídeo (MP4, WebM, MOV, MKV)")
+        .clicked()
+        {
+            app.actions
+                .push(Action::PickStickerSource(StickerSourceKind::Video));
+        }
+    });
+
     let Some(mut draft) = app.sticker_draft.clone() else {
+        ui.add_space(12.0);
+        Frame::new()
+            .fill(palette.surface)
+            .stroke(Stroke::new(1.0, palette.outline))
+            .corner_radius(CornerRadius::same(theme::RADIUS))
+            .inner_margin(Margin::same(22))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+                    theme::paint_icon(ui, Icon::Sticker, icon_rect, 34.0, palette.accent);
+                    ui.add_space(8.0);
+                    theme::text(
+                        ui,
+                        "Escolha o tipo de figurinha acima",
+                        theme::semibold(15.0),
+                        palette.text,
+                    );
+                    ui.add_space(4.0);
+                    theme::paragraph(
+                        ui,
+                        "Crie figurinhas estáticas (PNG/JPG/WebP), animadas (GIF/WebP) ou de vídeo (MP4/WebM/MOV) em 512x512 e adicione direto ao seu WhatsApp.",
+                        theme::regular(13.0),
+                        palette.secondary,
+                    );
+                });
+            });
+        ui.add_space(8.0);
         cancel_row(app, ui);
         return;
     };
+
+    // Stage 3: sticker created — show live preview + "Adicionar ao WhatsApp".
+    if let Some(created) = draft.created.clone() {
+        ui.add_space(6.0);
+        let (area, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 240.0), Sense::hover());
+        if ui.is_rect_visible(area) {
+            ui.painter()
+                .rect_filled(area, CornerRadius::same(theme::RADIUS), palette.surface);
+            ui.painter().rect_stroke(
+                area,
+                CornerRadius::same(theme::RADIUS),
+                Stroke::new(1.0, palette.outline),
+                egui::StrokeKind::Inside,
+            );
+            let preview_rect = egui::Rect::from_center_size(area.center(), vec2(204.0, 204.0));
+            if created.animated {
+                match crate::animation::frame(ui, &created.path, preview_rect, app.window_focused) {
+                    crate::animation::Frame::Ready(texture) => {
+                        ui.painter().image(
+                            texture.id(),
+                            preview_rect,
+                            egui::Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                    }
+                    _ => {
+                        super::widgets::file_image(ui, &created.path)
+                            .fit_to_exact_size(preview_rect.size())
+                            .paint_at(ui, preview_rect);
+                    }
+                }
+            } else {
+                super::widgets::file_image(ui, &created.path)
+                    .fit_to_exact_size(preview_rect.size())
+                    .paint_at(ui, preview_rect);
+            }
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let kind_label = if created.animated {
+                "Animada"
+            } else {
+                "Estática"
+            };
+            theme::text(
+                ui,
+                format!(
+                    "Figurinha pronta · 512x512 · {kind_label} · {:.0} KB",
+                    (created.bytes as f64 / 1024.0).max(1.0)
+                ),
+                theme::medium(12.5),
+                palette.secondary,
+            );
+        });
+        if created.added_to_whatsapp {
+            theme::text(
+                ui,
+                "Salva nas suas Favoritas e sincronizada com o WhatsApp.",
+                theme::medium(12.5),
+                palette.accent,
+            );
+        }
+        ui.add_space(8.0);
+        let can_send = app.open_chat.is_some();
+        let mut back_to_edit = false;
+        let mut reset_draft = false;
+        ui.horizontal(|ui| {
+            if theme::soft_button(ui, &palette, Some(Icon::ArrowLeft), "Editar", false).clicked() {
+                back_to_edit = true;
+            }
+            if theme::soft_button(ui, &palette, None, "Nova", false).clicked() {
+                reset_draft = true;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let add_label = if created.added_to_whatsapp {
+                    "Adicionada ao WhatsApp"
+                } else {
+                    "Adicionar ao WhatsApp"
+                };
+                if theme::soft_button(
+                    ui,
+                    &palette,
+                    Some(if created.added_to_whatsapp {
+                        Icon::Check
+                    } else {
+                        Icon::Star
+                    }),
+                    add_label,
+                    !created.added_to_whatsapp,
+                )
+                .clicked()
+                    && !created.added_to_whatsapp
+                {
+                    app.actions
+                        .push(Action::AddCreatedStickerToWhatsApp(created.path.clone()));
+                }
+                if can_send
+                    && theme::soft_button(ui, &palette, Some(Icon::Send), "Enviar", false).clicked()
+                {
+                    app.actions
+                        .push(Action::SendCreatedSticker(created.path.clone()));
+                }
+            });
+        });
+        if back_to_edit {
+            draft.created = None;
+            app.sticker_draft = Some(draft);
+        } else if reset_draft {
+            app.sticker_draft = None;
+        }
+        return;
+    }
+
+    // Stage 2: interactive crop, video trim, transparency, emojis, and create button.
     let (area, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), MAKER_VIEW), Sense::drag());
-    let scale = (area.width() / draft.width as f32).min(area.height() / draft.height as f32);
+    let scale = (area.width() / draft.width.max(1) as f32)
+        .min(area.height() / draft.height.max(1) as f32);
     let picture = egui::Rect::from_center_size(
         area.center(),
         vec2(draft.width as f32 * scale, draft.height as f32 * scale),
     );
-    if response.dragged() && scale > 0.0 {
+    if response.dragged() && scale > 0.0 && !draft.converting {
         let delta = response.drag_delta() / scale;
         draft.crop = draft.crop.moved(
             delta.x.round() as i64,
@@ -1361,9 +1552,27 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
     if ui.is_rect_visible(area) {
         ui.painter()
             .rect_filled(area, CornerRadius::same(theme::RADIUS), palette.surface);
-        super::widgets::file_image(ui, &draft.source)
-            .fit_to_exact_size(picture.size())
-            .paint_at(ui, picture);
+        if draft.kind == StickerSourceKind::Animated {
+            match crate::animation::frame(ui, &draft.preview, picture, app.window_focused) {
+                crate::animation::Frame::Ready(texture) => {
+                    ui.painter().image(
+                        texture.id(),
+                        picture,
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                }
+                _ => {
+                    super::widgets::file_image(ui, &draft.preview)
+                        .fit_to_exact_size(picture.size())
+                        .paint_at(ui, picture);
+                }
+            }
+        } else {
+            super::widgets::file_image(ui, &draft.preview)
+                .fit_to_exact_size(picture.size())
+                .paint_at(ui, picture);
+        }
         let crop = egui::Rect::from_min_size(
             picture.min + vec2(draft.crop.x as f32, draft.crop.y as f32) * scale,
             egui::Vec2::splat(draft.crop.side as f32 * scale),
@@ -1393,35 +1602,70 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
             egui::StrokeKind::Inside,
         );
     }
-    let response = response.on_hover_cursor(egui::CursorIcon::Grab);
-    let _ = response;
+    let _ = response.on_hover_cursor(egui::CursorIcon::Grab);
+
     let largest = draft.width.min(draft.height).max(1);
     let smallest = (largest / 8).max(1);
     let mut side = draft.crop.side;
     ui.horizontal(|ui| {
-        theme::text(
-            ui,
-            crate::i18n::gettext(locale, "Size"),
-            theme::regular(13.0),
-            palette.secondary,
-        );
+        theme::text(ui, "Recorte", theme::regular(13.0), palette.secondary);
         ui.spacing_mut().slider_width = ui.available_width() - 8.0;
         ui.add(egui::Slider::new(&mut side, smallest..=largest).show_value(false));
     });
     if side != draft.crop.side {
         draft.crop = draft.crop.resized(side, draft.width, draft.height);
     }
-    if draft.transparent {
+
+    if draft.kind == StickerSourceKind::Video {
+        let total = draft.duration_secs.unwrap_or(6.0).max(1.0);
+        let max_dur = total.min(6.0);
+        draft.trim_duration = draft.trim_duration.clamp(1.0_f32.min(max_dur), max_dur);
+        let max_start = (total - draft.trim_duration).max(0.0);
+        draft.trim_start = draft.trim_start.clamp(0.0, max_start);
+        if max_start > 0.1 {
+            ui.horizontal(|ui| {
+                theme::text(
+                    ui,
+                    format!("Início ({:.1}s)", draft.trim_start),
+                    theme::regular(12.5),
+                    palette.secondary,
+                );
+                ui.spacing_mut().slider_width = ui.available_width() - 8.0;
+                ui.add(
+                    egui::Slider::new(&mut draft.trim_start, 0.0..=max_start)
+                        .show_value(false),
+                );
+            });
+        }
+        if max_dur > 1.0 {
+            ui.horizontal(|ui| {
+                theme::text(
+                    ui,
+                    format!("Duração ({:.1}s)", draft.trim_duration),
+                    theme::regular(12.5),
+                    palette.secondary,
+                );
+                ui.spacing_mut().slider_width = ui.available_width() - 8.0;
+                ui.add(
+                    egui::Slider::new(&mut draft.trim_duration, 1.0..=max_dur)
+                        .show_value(false),
+                );
+            });
+        }
+    }
+
+    if draft.transparent && draft.kind != StickerSourceKind::Video {
         ui.horizontal(|ui| {
             super::widgets::switch(ui, &palette, &mut draft.keep_transparent);
             theme::text(
                 ui,
-                crate::i18n::gettext(locale, "Keep the transparent background"),
+                "Manter fundo transparente",
                 theme::regular(13.0),
                 palette.text,
             );
         });
     }
+
     Frame::new()
         .fill(palette.surface)
         .corner_radius(CornerRadius::same(theme::RADIUS))
@@ -1431,12 +1675,9 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
                 egui::TextEdit::singleline(&mut draft.emojis)
                     .id(egui::Id::new("sticker-maker-emojis"))
                     .hint_text(
-                        egui::RichText::new(crate::i18n::gettext(
-                            locale,
-                            "Emojis that describe it, like 😂 or ❤️",
-                        ))
-                        .color(palette.dim)
-                        .font(theme::regular(13.0)),
+                        egui::RichText::new("Emojis da figurinha, ex: 😂 ❤️ 🔥")
+                            .color(palette.dim)
+                            .font(theme::regular(13.0)),
                     )
                     .font(theme::regular(13.0))
                     .text_color(palette.text)
@@ -1444,30 +1685,32 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
                     .desired_width(f32::INFINITY),
             );
         });
+
+    if let Some(error) = &draft.error {
+        theme::paragraph(ui, error, theme::regular(12.5), palette.danger);
+    }
+
+    let converting = draft.converting;
     app.sticker_draft = Some(draft);
     ui.add_space(10.0);
-    let can_send = app.open_chat.is_some();
     ui.horizontal(|ui| {
+        if converting {
+            theme::spinner(ui, 16.0, palette.accent);
+            theme::text(
+                ui,
+                "Convertendo figurinha...",
+                theme::medium(13.0),
+                palette.secondary,
+            );
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if can_send
-                && theme::pill_button(ui, &palette, &crate::i18n::gettext(locale, "Send"), true)
+            if !converting
+                && theme::soft_button(ui, &palette, Some(Icon::Sticker), "Criar figurinha", true)
                     .clicked()
             {
-                app.actions.push(Action::MakeSticker { send: true });
+                app.actions.push(Action::CreateSticker);
             }
-            if theme::pill_button(
-                ui,
-                &palette,
-                &crate::i18n::gettext(locale, "Add to favorites"),
-                !can_send,
-            )
-            .clicked()
-            {
-                app.actions.push(Action::MakeSticker { send: false });
-            }
-            if theme::pill_button(ui, &palette, &crate::i18n::gettext(locale, "Cancel"), false)
-                .clicked()
-            {
+            if theme::soft_button(ui, &palette, None, "Cancelar", false).clicked() {
                 app.actions.push(Action::CloseDialog);
             }
         });

@@ -2477,12 +2477,53 @@ pub struct PictureOrigin {
     pub turns: u8,
 }
 
-/// A picture on its way to becoming a sticker.
+/// Media source type for the built-in sticker creator.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StickerSourceKind {
+    #[default]
+    Static,
+    Animated,
+    Video,
+}
+
+/// Inspected metadata for a picked sticker source file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StickerSourceInspection {
+    pub source: PathBuf,
+    pub preview: PathBuf,
+    pub kind: StickerSourceKind,
+    pub width: u32,
+    pub height: u32,
+    pub transparent: bool,
+    pub duration_secs: Option<f32>,
+}
+
+/// A finished sticker created by the built-in sticker maker, ready to preview,
+/// add to the user's WhatsApp favorites, or send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedSticker {
+    pub path: PathBuf,
+    pub animated: bool,
+    pub bytes: usize,
+    pub added_to_whatsapp: bool,
+}
+
+/// A picture, animated GIF/WebP, or video on its way to becoming a sticker.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StickerDraft {
     pub source: PathBuf,
+    /// Preview image displayed in the crop editor (`source` for images/GIFs,
+    /// extracted poster frame for videos).
+    pub preview: PathBuf,
+    pub kind: StickerSourceKind,
     pub width: u32,
     pub height: u32,
+    /// Total duration in seconds for video clips.
+    pub duration_secs: Option<f32>,
+    /// Start offset in seconds when trimming a video sticker.
+    pub trim_start: f32,
+    /// Clip length in seconds (1.0..=6.0) when trimming a video sticker.
+    pub trim_duration: f32,
     /// The picture has see-through pixels.
     pub transparent: bool,
     pub crop: StickerCrop,
@@ -2490,6 +2531,12 @@ pub struct StickerDraft {
     pub keep_transparent: bool,
     /// Emojis typed for search, WhatsApp's suggestions, or both.
     pub emojis: String,
+    /// True while background conversion is in progress.
+    pub converting: bool,
+    /// Inline error message if conversion failed.
+    pub error: Option<String>,
+    /// Finished 512x512 WebP ready for preview and "Add to WhatsApp".
+    pub created: Option<CreatedSticker>,
 }
 
 /// Sticker pack stored as a folder of WebP files, imported or made here.
@@ -3249,6 +3296,20 @@ pub enum Action {
     ShareStickerPack(PathBuf),
     /// Chooses a picture for the sticker maker.
     PickStickerPicture,
+    /// Opens the built-in sticker creator modal (static, animated, or video).
+    OpenStickerMaker,
+    /// Opens a file picker filtered for a specific sticker source kind.
+    PickStickerSource(StickerSourceKind),
+    /// Converts the active sticker draft into a 512x512 WebP and displays its
+    /// preview inside the sticker maker so the user can add it to WhatsApp.
+    CreateSticker,
+    /// Adds a created sticker to the user's WhatsApp favorites (uploading and
+    /// syncing via AppState) and keeps it in the Favorites shelf.
+    AddCreatedStickerToWhatsApp(PathBuf),
+    /// Sends a created sticker directly to the currently open chat.
+    SendCreatedSticker(PathBuf),
+    /// Forces a full sticker sync with the phone (favorites + recent + chat stickers).
+    SyncStickers,
     /// Makes the drafted sticker, then sends it to the open chat or adds it
     /// to favorites.
     MakeSticker {
@@ -3430,6 +3491,8 @@ pub enum Action {
     ShowUpdate,
     CloseUpdate,
     DownloadUpdate,
+    /// Downloads the update and installs/restarts automatically once verified.
+    DownloadAndInstallUpdate,
     InstallUpdate,
     SetTheme(crate::settings::ThemeChoice),
     /// Draws the interface in the platform's font or in the bundled Inter.

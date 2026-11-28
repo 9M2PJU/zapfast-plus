@@ -1204,9 +1204,42 @@ pub enum Command {
         release: crate::updates::Release,
         source: crate::updates::Source,
     },
+    DownloadDistroUpdate {
+        release: crate::updates::Release,
+        plan: crate::updates::DistroPlan,
+    },
     InstallUpdate {
         prepared: Box<crate::updates::Prepared>,
         arguments: Vec<String>,
+    },
+    InstallDistroUpdate {
+        prepared: Box<crate::updates::DistroPrepared>,
+        arguments: Vec<String>,
+    },
+    /// Opens a file dialog filtered for static, animated, or video stickers.
+    PickStickerSource(crate::model::StickerSourceKind),
+    /// Internal result of picking/inspecting a sticker source file.
+    StickerSourcePicked(Result<crate::model::StickerSourceInspection, String>),
+    /// Converts the drafted static/animated/video media into a 512x512 WebP.
+    CreateSticker {
+        source: PathBuf,
+        kind: crate::model::StickerSourceKind,
+        crop: crate::model::StickerCrop,
+        transparent: bool,
+        trim_start: f32,
+        trim_duration: f32,
+        emojis: Vec<String>,
+    },
+    /// Internal result of `CreateSticker`.
+    StickerCreated(Result<(PathBuf, bool, usize), String>),
+    /// Saves a newly created sticker into WhatsApp favorites and syncs it.
+    AddCreatedStickerToWhatsApp(PathBuf),
+    /// Forces a full sticker sync with the linked phone (favorites + recent + chat stickers).
+    SyncStickers,
+    /// Internal result of a full sticker AppState resync.
+    StickersSynced {
+        complete: bool,
+        manual: bool,
     },
     /// Updates GB privacy/media/status flags inside the worker.
     SetGbConfig(crate::gb::GbWorkerConfig),
@@ -1626,12 +1659,22 @@ pub enum Event {
         url: String,
     },
     UpdateSupport(Result<crate::updates::Installation, String>),
+    UpdateDistroPlan(Option<crate::updates::DistroPlan>),
     UpdateProgress {
         received: u64,
         total: u64,
     },
     UpdateDownloaded(Result<Box<crate::updates::Prepared>, String>),
+    DistroUpdateDownloaded(Result<Box<crate::updates::DistroPrepared>, String>),
     UpdateInstalling(Result<(), String>),
+    /// Inspected static/animated/video source ready in the sticker creator.
+    StickerSourcePicked(Result<crate::model::StickerSourceInspection, String>),
+    /// Created 512x512 WebP sticker ready to preview and add to WhatsApp.
+    StickerCreated(Result<(PathBuf, bool, usize), String>),
+    /// Confirms that a created sticker was added to WhatsApp favorites.
+    StickerAddedToWhatsApp(PathBuf),
+    /// Whether a full sticker sync with WhatsApp is currently running.
+    StickerSyncing(bool),
     /// A send was refused before anything left this computer. It returns
     /// what was being sent so the user loses neither text nor a recording.
     SendRefused {

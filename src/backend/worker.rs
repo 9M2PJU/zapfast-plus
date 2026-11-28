@@ -1204,28 +1204,15 @@ pub async fn run(
     // state rebuilt from a snapshot; a new link receives it with the first sync.
     let privacy_snapshot =
         !privacy_confirmed && archive.chats().is_ok_and(|chats| !chats.is_empty());
-    // A new link receives the phone's favorites and its "Keep chats archived"
-    // with its first sync; only an archive filled before ZapFast followed
-    // them needs them replayed.
+    // Always replay RegularLow until we confirm favorites synced on this account
+    // (Android phones often skip or delay favoriteSticker during initial pairing).
     let replayed = [
         stickers::FAVORITES_RECOVERED,
         stickers::UNARCHIVE_SETTING_RECOVERED,
     ];
     let favorites_recovered = replayed
         .iter()
-        .all(|key| archive.meta(key).ok().flatten().as_deref() == Some("complete"))
-        || (archive.chats().is_ok_and(|chats| chats.is_empty()) && {
-            // Every key is written, so one failure does not leave the other
-            // unrecorded.
-            let mut recorded = true;
-            for key in replayed {
-                if let Err(error) = archive.set_meta(key, "complete") {
-                    log::warn!("could not record the chat settings replay: {error}");
-                    recorded = false;
-                }
-            }
-            recorded
-        });
+        .all(|key| archive.meta(key).ok().flatten().as_deref() == Some("complete"));
     // The phone's own setting, read before the archive moves into the worker.
     let (phone_unarchive_chats, phone_unarchive_unread) = match archive.unarchive_chats() {
         Ok(setting) => (setting, false),
@@ -1362,6 +1349,8 @@ pub async fn run(
         favorites_again: false,
         favorites_recovered,
         favorites_recovering: false,
+        stickers_syncing: false,
+        sync_stickers_on_connect: false,
         first_names_recovered,
         first_names_recovering: false,
         stars_recovered,
@@ -2038,6 +2027,10 @@ struct Worker {
     /// Chat stickers clicked while a picker download of theirs was in
     /// flight, downloaded again, re-upload and all, if that one fails.
     sticker_clicked: HashSet<(ChatId, String)>,
+    /// Whether a full sticker AppState resync is currently running.
+    stickers_syncing: bool,
+    /// Set on `PairSuccess` so the very first `Connected` runs a full sticker sync.
+    sync_stickers_on_connect: bool,
     /// Those clicked stickers downloading again; one that arrives refreshes
     /// the picker's shelves, as a picker download would.
     sticker_retried: HashSet<(ChatId, String)>,
@@ -4937,6 +4930,7 @@ impl Worker {
                 self.pair_code = None;
                 self.pairing_phone = None;
                 self.remember_identity(Some(pair.id.clone()), Some(pair.lid.clone()), None);
+                self.sync_stickers_on_connect = true;
                 self.set_status(LinkStatus::Connecting);
             }
             E::PairError(pair_error) => {
@@ -4964,7 +4958,12 @@ impl Worker {
                 self.poll_history.reconnect(Instant::now());
                 self.push_favorites();
                 self.fetch_missing_favorites();
-                self.recover_favorites();
+                self.fetch_missing_stickers();
+                if std::mem::take(&mut self.sync_stickers_on_connect) {
+                    self.sync_all_stickers(false);
+                } else {
+                    self.recover_favorites();
+                }
                 self.recover_first_names();
                 self.recover_stars();
                 self.recover_link_previews();
@@ -7394,6 +7393,10 @@ impl Worker {
                 log::warn!("could not store a sticker");
             }
         }
+        if !parsed.stickers.is_empty() {
+            self.fetch_missing_stickers();
+            self.emit_stickers();
+        }
         for chat in &parsed.chats {
             if let (Some(lid), Some(pn)) = (&chat.lid_jid, &chat.pn_jid)
                 && let (Some(lid), Some(pn)) = (Self::jid_of(lid), Self::jid_of(pn))
@@ -9551,6 +9554,12 @@ impl Worker {
                         .and_then(|updater| {
                             updater.installation().map_err(|reason| reason.to_string())
                         });
+                    let distro = if result.is_ok() {
+                        None
+                    } else {
+                        crate::updates::detect_distro_plan()
+                    };
+                    let _ = events.send(Event::UpdateDistroPlan(distro));
                     let _ = events.send(Event::UpdateSupport(result));
                     waker.wake();
                 });
@@ -9574,6 +9583,24 @@ impl Worker {
                     waker.wake();
                 });
             }
+            Command::DownloadDistroUpdate { release, plan } => {
+                let events = self.events.clone();
+                let waker = self.waker.clone();
+                tokio::task::spawn_blocking(move || {
+                    let result = crate::updates::download_distro_update(
+                        &release,
+                        &plan,
+                        |received, total| {
+                            let _ = events.send(Event::UpdateProgress { received, total });
+                            waker.wake();
+                        },
+                    )
+                    .map(Box::new)
+                    .map_err(|error| format!("{error:#}"));
+                    let _ = events.send(Event::DistroUpdateDownloaded(result));
+                    waker.wake();
+                });
+            }
             Command::InstallUpdate {
                 prepared,
                 arguments,
@@ -9587,6 +9614,95 @@ impl Worker {
                     let _ = events.send(Event::UpdateInstalling(result));
                     waker.wake();
                 });
+            }
+            Command::InstallDistroUpdate {
+                prepared,
+                arguments,
+            } => {
+                let events = self.events.clone();
+                let waker = self.waker.clone();
+                tokio::task::spawn_blocking(move || {
+                    let result = crate::updates::apply_distro_update(*prepared, arguments)
+                        .map_err(|error| format!("{error:#}"));
+                    let _ = events.send(Event::UpdateInstalling(result));
+                    waker.wake();
+                });
+            }
+            Command::PickStickerSource(kind) => {
+                let commands = self.commands.clone();
+                let cache_dir = self.dirs.sticker_cache_dir().join("maker-previews");
+                tokio::task::spawn_blocking(move || {
+                    use crate::model::StickerSourceKind;
+                    let dialog = match kind {
+                        StickerSourceKind::Static => rfd::FileDialog::new()
+                            .set_title("Escolher imagem para figurinha estática")
+                            .add_filter("Imagens", &["png", "jpg", "jpeg", "webp", "bmp"]),
+                        StickerSourceKind::Animated => rfd::FileDialog::new()
+                            .set_title("Escolher GIF ou WebP animado")
+                            .add_filter("Imagens animadas", &["gif", "webp"]),
+                        StickerSourceKind::Video => rfd::FileDialog::new()
+                            .set_title("Escolher vídeo para figurinha")
+                            .add_filter("Vídeos", &["mp4", "webm", "mov", "mkv", "avi", "m4v"]),
+                    };
+                    let result = match dialog.pick_file() {
+                        Some(path) => super::sticker_maker::inspect_media(&path, kind, &cache_dir),
+                        None => Err(String::new()),
+                    };
+                    let _ = commands.send(Command::StickerSourcePicked(result));
+                });
+            }
+            Command::StickerSourcePicked(result) => match result {
+                Ok(inspected) => self.emit(Event::StickerSourcePicked(Ok(inspected))),
+                Err(error) if error.is_empty() => {}
+                Err(error) => self.emit(Event::StickerSourcePicked(Err(error))),
+            },
+            Command::CreateSticker {
+                source,
+                kind,
+                crop,
+                transparent,
+                trim_start,
+                trim_duration,
+                emojis,
+            } => {
+                let commands = self.commands.clone();
+                let dir = self.dirs.sticker_cache_dir().join("made");
+                tokio::task::spawn_blocking(move || {
+                    let result = super::sticker_maker::make_media(
+                        &source,
+                        kind,
+                        crop,
+                        transparent,
+                        trim_start,
+                        trim_duration,
+                        &emojis,
+                    )
+                    .and_then(|(sticker, animated)| {
+                        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+                        let size = sticker.len();
+                        let hash = super::sticker_store::content_hash(&sticker);
+                        let path = dir.join(format!("{hash}.webp"));
+                        std::fs::write(&path, sticker).map_err(|error| error.to_string())?;
+                        Ok((path, animated, size))
+                    });
+                    let _ = commands.send(Command::StickerCreated(result));
+                });
+            }
+            Command::StickerCreated(result) => {
+                self.emit(Event::StickerCreated(result));
+            }
+            Command::AddCreatedStickerToWhatsApp(path) => {
+                self.favorite_sticker(&path);
+                self.emit(Event::StickerAddedToWhatsApp(path));
+                self.emit(Event::Info(
+                    "Figurinha adicionada aos seus favoritos do WhatsApp!".to_owned(),
+                ));
+            }
+            Command::SyncStickers => {
+                self.sync_all_stickers(true);
+            }
+            Command::StickersSynced { complete, manual } => {
+                self.stickers_synced(complete, manual);
             }
             Command::CheckForUpdates => {
                 let events = self.events.clone();
@@ -22964,6 +23080,8 @@ mod receipt_tests {
             favorites_again: false,
             favorites_recovered: true,
             favorites_recovering: false,
+            stickers_syncing: false,
+            sync_stickers_on_connect: false,
             first_names_recovered: true,
             first_names_recovering: false,
             stars_recovered: true,

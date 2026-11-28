@@ -263,10 +263,15 @@ async fn push_favorite(client: &Client, push: FavoritePush) -> Result<Vec<u8>, S
         let bytes = tokio::fs::read(&push.file)
             .await
             .map_err(|error| error.to_string())?;
-        let size = image::ImageReader::new(std::io::Cursor::new(&bytes))
-            .with_guessed_format()
+        let size = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&bytes))
             .ok()
-            .and_then(|reader| reader.into_dimensions().ok());
+            .map(|decoder| image::ImageDecoder::dimensions(&decoder))
+            .or_else(|| {
+                image::ImageReader::new(std::io::Cursor::new(&bytes))
+                    .with_guessed_format()
+                    .ok()
+                    .and_then(|reader| reader.into_dimensions().ok())
+            });
         let upload = client
             .upload(bytes, MediaType::Sticker, UploadOptions::default())
             .await
@@ -773,14 +778,16 @@ impl Worker {
                     .filter_map(|sticker| sticker.path),
             );
         }
-        if let Ok(rows) = self.archive.recent_stickers(REFERENCE_SEARCH, true) {
-            candidates.extend(rows.into_iter().filter_map(|sticker| {
-                let raw = sticker.raw.as_deref()?;
-                let message = wa::Message::decode_from_slice(raw).ok()?;
-                let found = super::sticker_of(message.get_base_message())?;
-                (sticker_hash(found.file_sha256.as_deref(), None).as_deref() == Some(hash))
-                    .then_some(sticker.path)
-            }));
+        for from_me in [true, false] {
+            if let Ok(rows) = self.archive.recent_stickers(REFERENCE_SEARCH, from_me) {
+                candidates.extend(rows.into_iter().filter_map(|sticker| {
+                    let raw = sticker.raw.as_deref()?;
+                    let message = wa::Message::decode_from_slice(raw).ok()?;
+                    let found = super::sticker_of(message.get_base_message())?;
+                    (sticker_hash(found.file_sha256.as_deref(), None).as_deref() == Some(hash))
+                        .then_some(sticker.path)
+                }));
+            }
         }
         candidates.extend(
             self.sticker_packs()
@@ -872,6 +879,7 @@ impl Worker {
                     let _ = std::fs::remove_file(&path);
                 }
                 self.emit_stickers();
+                self.pump_favorite_stickers();
             }
             Err(error) if super::sticker_pace::rate_limited(&error) => {
                 log::warn!("favorite sticker downloads paused: the server asked to slow down");
@@ -887,12 +895,112 @@ impl Worker {
                     &format!("favorite_sticker_gone:{hash}"),
                     &crate::util::now().to_string(),
                 );
+                self.pump_favorite_stickers();
             }
             // The phone's record stays, so the next connection tries again.
-            Err(error) => log::warn!(
-                "could not fetch a favorite sticker; retrying on the next connection: {}",
-                redacted(&error)
-            ),
+            Err(error) => {
+                log::warn!(
+                    "could not fetch a favorite sticker; retrying on the next connection: {}",
+                    redacted(&error)
+                );
+                self.pump_favorite_stickers();
+            }
+        }
+    }
+
+    /// Forces a full sticker sync with the phone: replays the `RegularLow`
+    /// AppState snapshot (so all Android/iOS favorites arrive even if initial
+    /// sync missed them), clears failed/gone caches on manual sync, pushes
+    /// local favorites, and downloads missing favorites, recent, and chat stickers.
+    pub(super) fn sync_all_stickers(&mut self, manual: bool) {
+        let Some(client) = self.client.clone() else {
+            if manual {
+                self.emit(Event::Error(
+                    "Conecte-se ao WhatsApp para sincronizar suas figurinhas.".to_owned(),
+                ));
+            }
+            return;
+        };
+        if !matches!(self.status, LinkStatus::Connected) {
+            if manual {
+                self.emit(Event::Error(
+                    "Aguarde a conexão com o WhatsApp para sincronizar as figurinhas.".to_owned(),
+                ));
+            }
+            return;
+        }
+        if manual {
+            self.sticker_failed.clear();
+            self.sticker_download_failed.clear();
+            self.sticker_pace.clear_pause();
+            let _ = self.archive.clear_gone_favorite_stickers();
+        }
+        self.push_favorites();
+        self.fetch_missing_favorites();
+        self.fetch_missing_stickers();
+        self.emit_stickers();
+
+        if self.stickers_syncing {
+            return;
+        }
+        self.stickers_syncing = true;
+        self.emit(Event::StickerSyncing(true));
+        log::info!(
+            "starting full sticker sync with phone (manual={manual})"
+        );
+        let commands = self.commands.clone();
+        tokio::spawn(async move {
+            use whatsapp_rust::WAPatchName;
+            let complete = match client
+                .resync_app_state(
+                    [WAPatchName::RegularLow],
+                    whatsapp_rust::AppStateResyncMode::Snapshot,
+                )
+                .await
+            {
+                Ok(report) => report.synced.contains(&WAPatchName::RegularLow),
+                Err(error) => {
+                    log::warn!("full sticker resync failed: {error}");
+                    false
+                }
+            };
+            let _ = commands.send(Command::StickersSynced { complete, manual });
+        });
+    }
+
+    /// Finishes `sync_all_stickers`: downloads any newly discovered favorites
+    /// and phone stickers, refreshes the picker shelves, and informs the user.
+    pub(super) fn stickers_synced(&mut self, complete: bool, manual: bool) {
+        self.stickers_syncing = false;
+        self.emit(Event::StickerSyncing(false));
+        if complete {
+            self.favorites_recovered = true;
+            for key in [FAVORITES_RECOVERED, UNARCHIVE_SETTING_RECOVERED] {
+                let _ = self.archive.set_meta(key, "complete");
+            }
+        }
+        self.fetch_missing_favorites();
+        self.fetch_missing_stickers();
+        self.emit_stickers();
+        if manual {
+            let fav_count = self.saved_stickers().len();
+            let pending_favs = self.favorite_fetches.len()
+                + usize::from(!self.sticker_pace.is_empty());
+            if complete {
+                if pending_favs > 0 || self.picker_downloads() > 0 {
+                    self.emit(Event::Info(format!(
+                        "Sincronização iniciada: baixando figurinhas do celular ({fav_count} favoritas locais)."
+                    )));
+                } else {
+                    self.emit(Event::Info(format!(
+                        "Figurinhas sincronizadas ({fav_count} favoritas)."
+                    )));
+                }
+            } else {
+                self.emit(Event::Error(
+                    "Não foi possível sincronizar todas as figurinhas agora. Tente novamente em instantes.".to_owned(),
+                ));
+            }
         }
     }
 

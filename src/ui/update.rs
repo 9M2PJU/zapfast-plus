@@ -1,4 +1,6 @@
-use egui::{Align, CornerRadius, Frame, Layout, Margin, RichText, Stroke};
+use egui::{
+    Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, vec2,
+};
 
 use crate::app::App;
 use crate::model::Action;
@@ -14,62 +16,146 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         return;
     };
     let palette = app.palette;
-    let locale = app.locale;
+    let screen = ctx.content_rect();
     let mut close = false;
+
+    let native_supported = matches!(app.update_support, Some(Ok(_)));
+    let distro_supported = app.update_distro_plan.is_some();
+    let can_auto_install = native_supported || distro_supported;
+    let platform = crate::updates::platform_label(
+        app.update_support.as_ref().and_then(|r| r.as_ref().ok()),
+        app.update_distro_plan.as_ref(),
+    );
+
+    // Fullscreen blurred backdrop covering the entire window behind the modal.
+    egui::Area::new(egui::Id::new("zapfast-update-backdrop"))
+        .fixed_pos(screen.min)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let (rect, response) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().add(super::glass::backdrop(rect));
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 165));
+            // Allow clicking outside the modal only while idle/failed.
+            if response.clicked()
+                && !matches!(
+                    app.update_download,
+                    DownloadState::Downloading { .. } | DownloadState::Installing
+                )
+            {
+                close = true;
+            }
+        });
+
     let frame = Frame::new()
         .fill(palette.overlay)
-        .stroke(Stroke::new(1.0, palette.outline))
-        .corner_radius(CornerRadius::same(theme::RADIUS + 4))
-        .inner_margin(Margin::same(22))
+        .stroke(Stroke::new(1.2, palette.accent))
+        .corner_radius(CornerRadius::same(theme::RADIUS + 6))
+        .inner_margin(Margin::same(24))
         .shadow(palette.modal_shadow());
-    egui::Window::new(crate::i18n::gettext(locale, "Update ZapFast"))
+
+    egui::Window::new("Nova atualização disponível")
         .id(egui::Id::new("zapfast-update"))
+        .order(egui::Order::Foreground)
         .title_bar(false)
         .resizable(false)
         .auto_sized()
         .frame(frame)
-        .default_width(420.0)
+        .default_width(440.0)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
-            ui.set_width(420.0_f32.min((ctx.content_rect().width() - 64.0).max(240.0)));
+            ui.set_width(440.0_f32.min((screen.width() - 56.0).max(260.0)));
             ui.horizontal(|ui| {
-                theme::text(
-                    ui,
-                    crate::i18n::gettext(locale, "Update ZapFast"),
-                    theme::bold(20.0),
-                    palette.text,
+                let (badge_rect, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
+                ui.painter().rect_filled(
+                    badge_rect,
+                    CornerRadius::same(10),
+                    palette.accent.gamma_multiply(0.18),
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    close |= theme::icon_button(
+                ui.painter().rect_stroke(
+                    badge_rect,
+                    CornerRadius::same(10),
+                    Stroke::new(1.0, palette.accent.gamma_multiply(0.6)),
+                    egui::StrokeKind::Inside,
+                );
+                theme::paint_icon(ui, Icon::Download, badge_rect, 18.0, palette.accent);
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    theme::text(
                         ui,
-                        Icon::X,
-                        18.0,
-                        palette.secondary,
+                        "Nova atualização disponível",
+                        theme::bold(19.0),
                         palette.text,
-                        &crate::i18n::gettext(locale, "Close update"),
-                    )
-                    .clicked();
+                    );
+                    theme::text(
+                        ui,
+                        format!("ZapFast Plus v{} -> v{}", env!("CARGO_PKG_VERSION"), release.version),
+                        theme::medium(13.0),
+                        palette.accent,
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    let busy = matches!(
+                        app.update_download,
+                        DownloadState::Downloading { .. } | DownloadState::Installing
+                    );
+                    if !busy
+                        && theme::icon_button(
+                            ui,
+                            Icon::X,
+                            18.0,
+                            palette.secondary,
+                            palette.text,
+                            "Fechar atualização",
+                        )
+                        .clicked()
+                    {
+                        close = true;
+                    }
                 });
             });
-            ui.add_space(4.0);
-            theme::text(
-                ui,
-                format!("{} → {}", env!("CARGO_PKG_VERSION"), release.version),
-                theme::regular(14.0),
-                palette.secondary,
-            );
-            ui.add_space(20.0);
-            let mut action = None;
-            let mut release_link = crate::i18n::gettext(locale, "Release notes");
+
+            ui.add_space(12.0);
+            Frame::new()
+                .fill(palette.surface)
+                .stroke(Stroke::new(1.0, palette.outline))
+                .corner_radius(CornerRadius::same(theme::RADIUS))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    theme::text(
+                        ui,
+                        format!("Sistema detectado: {platform}"),
+                        theme::medium(12.5),
+                        palette.text,
+                    );
+                    ui.add_space(3.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Seu login, conversas, figurinhas e configurações serão mantidos automaticamente após a atualização.",
+                            )
+                            .font(theme::regular(12.5))
+                            .color(palette.secondary),
+                        )
+                        .wrap(),
+                    );
+                });
+
+            ui.add_space(16.0);
+            let mut primary_action: Option<(String, Action)> = None;
+            let mut release_link = "Ver notas da release".to_owned();
+
+            let distro_ready = app.update_distro_prepared.is_some();
             match &app.update_download {
                 DownloadState::Downloading { received, total } => {
                     let checking = *total > 0 && received == total;
                     theme::text(
                         ui,
                         if checking {
-                            crate::i18n::gettext(locale, "Checking download…")
+                            "Verificando integridade SHA-256..."
                         } else {
-                            crate::i18n::gettext(locale, "Downloading update…")
+                            "Baixando atualização automaticamente..."
                         },
                         theme::medium(14.0),
                         palette.text,
@@ -77,20 +163,18 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     ui.add_space(8.0);
                     if *total > 0 {
                         ui.add(
-                            egui::ProgressBar::new(*received as f32 / *total as f32)
+                            egui::ProgressBar::new((*received as f32 / *total as f32).clamp(0.0, 1.0))
                                 .fill(palette.accent)
-                                .desired_height(6.0),
+                                .desired_height(7.0),
                         );
                         ui.add_space(6.0);
-                        let progress_text = crate::i18n::gettext(locale, "{received} of {total} MB")
-                            .replace(
-                                "{received}",
-                                &format!("{:.1}", *received as f64 / 1_000_000.0),
-                            )
-                            .replace("{total}", &format!("{:.1}", *total as f64 / 1_000_000.0));
                         theme::text(
                             ui,
-                            progress_text,
+                            format!(
+                                "{:.1} de {:.1} MB",
+                                *received as f64 / 1_000_000.0,
+                                *total as f64 / 1_000_000.0
+                            ),
                             theme::regular(12.0),
                             palette.secondary,
                         );
@@ -101,24 +185,23 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 DownloadState::Ready(_) => {
                     theme::text(
                         ui,
-                        crate::i18n::gettext(locale, "Ready to install"),
+                        "Atualização pronta para instalar",
                         theme::semibold(14.0),
                         palette.text,
                     );
                     ui.add_space(6.0);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(crate::i18n::gettext(
-                                locale,
-                                "Finish any unsent messages or recordings before restarting. ZapFast will briefly disconnect, then reconnect automatically.",
-                            ))
-                            .font(theme::regular(14.0))
+                            RichText::new(
+                                "O ZapFast Plus vai reiniciar rapidamente para aplicar a versão nova e reconectar automaticamente.",
+                            )
+                            .font(theme::regular(13.5))
                             .color(palette.secondary),
                         )
                         .wrap(),
                     );
-                    action = Some((
-                        crate::i18n::gettext(locale, "Restart to update"),
+                    primary_action = Some((
+                        "Reiniciar e instalar".to_owned(),
                         Action::InstallUpdate,
                     ));
                 }
@@ -127,8 +210,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         theme::spinner(ui, 16.0, palette.accent);
                         theme::text(
                             ui,
-                            crate::i18n::gettext(locale, "Preparing to restart…"),
-                            theme::regular(14.0),
+                            "Instalando atualização e reiniciando...",
+                            theme::medium(14.0),
                             palette.text,
                         );
                     });
@@ -138,45 +221,85 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         message(ui, error, palette.danger);
                         ui.add_space(8.0);
                     }
-                    match &app.update_support {
-                        None => {
+                    if distro_ready {
+                        theme::text(
+                            ui,
+                            "Pacote verificado e pronto para instalar.",
+                            theme::semibold(14.0),
+                            palette.text,
+                        );
+                        primary_action = Some((
+                            "Instalar e reiniciar".to_owned(),
+                            Action::InstallUpdate,
+                        ));
+                    } else if app.update_support.is_none() && app.update_distro_plan.is_none() {
+                        ui.horizontal(|ui| {
                             theme::spinner(ui, 16.0, palette.accent);
-                        }
-                        Some(Err(reason)) => {
+                            theme::text(
+                                ui,
+                                "Detectando sistema operacional e método de instalação...",
+                                theme::regular(13.5),
+                                palette.secondary,
+                            );
+                        });
+                    } else if can_auto_install {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Deseja baixar e instalar a versão nova agora?",
+                                )
+                                .font(theme::regular(14.0))
+                                .color(palette.text),
+                            )
+                            .wrap(),
+                        );
+                        let label = if matches!(app.update_download, DownloadState::Failed(_)) {
+                            "Tentar baixar novamente"
+                        } else {
+                            "Baixar e instalar"
+                        };
+                        primary_action = Some((
+                            label.to_owned(),
+                            Action::DownloadAndInstallUpdate,
+                        ));
+                    } else {
+                        if let Some(Err(reason)) = &app.update_support {
                             message(ui, reason, palette.secondary);
-                            release_link = crate::i18n::gettext(locale, "Download from GitHub");
                         }
-                        Some(Ok(_)) => {
-                            action = Some((
-                                if matches!(app.update_download, DownloadState::Failed(_)) {
-                                    crate::i18n::gettext(locale, "Retry download")
-                                } else {
-                                    crate::i18n::gettext(locale, "Download update")
-                                },
-                                Action::DownloadUpdate,
-                            ));
-                        }
+                        release_link = "Baixar no GitHub".to_owned();
                     }
                 }
             }
-            ui.add_space(16.0);
+
+            ui.add_space(18.0);
+            let busy = matches!(
+                app.update_download,
+                DownloadState::Downloading { .. } | DownloadState::Installing
+            );
             ui.horizontal(|ui| {
+                ui.add(egui::Hyperlink::from_label_and_url(
+                    RichText::new(release_link)
+                        .font(theme::medium(13.0))
+                        .color(palette.secondary),
+                    &release.url,
+                ));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some((label, action)) = action
-                        && theme::soft_button(ui, &palette, None, &label, true).clicked()
+                    if let Some((label, action)) = primary_action
+                        && theme::soft_button(ui, &palette, Some(Icon::Download), &label, true)
+                            .clicked()
                     {
                         app.actions.push(action);
                     }
-                    ui.add_space(8.0);
-                    ui.add(egui::Hyperlink::from_label_and_url(
-                        RichText::new(release_link)
-                            .font(theme::medium(13.0))
-                            .color(palette.secondary),
-                        &release.url,
-                    ));
+                    if !busy {
+                        ui.add_space(6.0);
+                        if theme::soft_button(ui, &palette, None, "Agora não", false).clicked() {
+                            close = true;
+                        }
+                    }
                 });
             });
         });
+
     if close {
         app.actions.push(Action::CloseUpdate);
     }
@@ -186,7 +309,7 @@ fn message(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
     let line = super::widgets::line(
         ui,
         text,
-        theme::regular(14.0),
+        theme::regular(13.5),
         color,
         ui.available_width(),
         usize::MAX,
@@ -194,3 +317,6 @@ fn message(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
     let (rect, _) = ui.allocate_exact_size(line.size(), egui::Sense::hover());
     line.paint(ui, rect.min, color);
 }
+
+#[allow(dead_code)]
+fn _keep_rect_import(_: Rect) {}

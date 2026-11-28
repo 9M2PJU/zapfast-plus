@@ -116,7 +116,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     slide_shield(ctx, narrow, slide.is_some());
     focus::finish(ctx, main_navigation);
-    update::show(app, ctx);
     picker::show(app, ctx);
     dialogs::show(app, ctx);
     image_preview::show(app, ctx);
@@ -125,6 +124,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     image_editor::show(app, ctx);
     overlay::finish(ctx);
     drop_target(app, ctx);
+    update::show(app, ctx);
     toasts(app, ctx);
     focus_ring(app, ctx);
     announce(app, ctx);

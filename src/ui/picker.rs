@@ -1325,6 +1325,41 @@ fn sticker_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
         &mut app.sticker_search,
         &gettext(locale, "Search by emoji, word, or pack"),
     );
+    ui.horizontal(|ui| {
+        let sync_label = if app.sticker_syncing {
+            "Sincronizando figurinhas..."
+        } else {
+            "Sincronizar figurinhas"
+        };
+        if app.sticker_syncing {
+            theme::spinner(ui, 14.0, palette.accent);
+        }
+        if theme::soft_button(
+            ui,
+            palette,
+            if app.sticker_syncing {
+                None
+            } else {
+                Some(Icon::Refresh)
+            },
+            sync_label,
+            false,
+        )
+        .on_hover_text("Re-sincroniza todas as suas figurinhas favoritas e recentes do celular")
+        .clicked()
+            && !app.sticker_syncing
+        {
+            app.actions.push(Action::SyncStickers);
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if theme::soft_button(ui, palette, Some(Icon::Sticker), "Criar figurinha", false)
+                .on_hover_text("Criar figurinha estática, animada ou de vídeo")
+                .clicked()
+            {
+                app.actions.push(Action::OpenStickerMaker);
+            }
+        });
+    });
     shelf_strip(app, ui, palette);
     ui.add_space(2.0);
     let query = app.sticker_search.trim().to_owned();
@@ -1550,13 +1585,13 @@ fn add_page(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
             if theme::soft_button(
                 ui,
                 palette,
-                Some(Icon::Image),
-                &gettext(locale, "Make a sticker from a picture…"),
+                Some(Icon::Sticker),
+                "Criar figurinha (imagem, GIF ou vídeo)…",
                 false,
             )
             .clicked()
             {
-                app.actions.push(Action::PickStickerPicture);
+                app.actions.push(Action::OpenStickerMaker);
             }
         });
 }

@@ -804,6 +804,10 @@ pub struct App {
     pub show_update: bool,
     pub update_download: crate::updates::DownloadState,
     pub update_support: Option<Result<crate::updates::Installation, String>>,
+    pub update_distro_plan: Option<crate::updates::DistroPlan>,
+    pub update_distro_prepared: Option<Box<crate::updates::DistroPrepared>>,
+    pub update_auto_install: bool,
+    pub update_dismissed_version: Option<String>,
     update_inspecting: bool,
     pub update_arguments: Vec<String>,
     /// Whether to scroll the conversation to its newest message.
@@ -1738,6 +1742,10 @@ impl App {
             show_update: false,
             update_download: Default::default(),
             update_support: None,
+            update_distro_plan: None,
+            update_distro_prepared: None,
+            update_auto_install: false,
+            update_dismissed_version: None,
             update_inspecting: false,
             update_arguments: Vec::new(),
             scroll_to_bottom: true,
@@ -4880,18 +4888,98 @@ impl App {
                 transparent,
             } => {
                 self.sticker_draft = Some(crate::model::StickerDraft {
+                    preview: path.clone(),
                     source: path,
+                    kind: crate::model::StickerSourceKind::Static,
                     width,
                     height,
+                    duration_secs: None,
+                    trim_start: 0.0,
+                    trim_duration: 5.0,
                     transparent,
                     crop: crate::model::StickerCrop::centered(width, height),
                     keep_transparent: transparent,
                     emojis: String::new(),
+                    converting: false,
+                    error: None,
+                    created: None,
                 });
                 if live {
                     self.picker = None;
                     self.dialog = Some(Dialog::StickerMaker);
                 }
+            }
+            Event::StickerSourcePicked(result) => match result {
+                Ok(inspected) => {
+                    let trim_duration = inspected
+                        .duration_secs
+                        .map(|d| d.clamp(1.0, 6.0))
+                        .unwrap_or(5.0);
+                    self.sticker_draft = Some(crate::model::StickerDraft {
+                        source: inspected.source,
+                        preview: inspected.preview,
+                        kind: inspected.kind,
+                        width: inspected.width,
+                        height: inspected.height,
+                        duration_secs: inspected.duration_secs,
+                        trim_start: 0.0,
+                        trim_duration,
+                        transparent: inspected.transparent,
+                        crop: crate::model::StickerCrop::centered(
+                            inspected.width,
+                            inspected.height,
+                        ),
+                        keep_transparent: inspected.transparent,
+                        emojis: String::new(),
+                        converting: false,
+                        error: None,
+                        created: None,
+                    });
+                    if live {
+                        self.picker = None;
+                        self.dialog = Some(Dialog::StickerMaker);
+                    }
+                }
+                Err(error) => {
+                    if let Some(draft) = self.sticker_draft.as_mut() {
+                        draft.error = Some(error);
+                    } else {
+                        self.toast_error(error);
+                    }
+                }
+            },
+            Event::StickerCreated(result) => match result {
+                Ok((path, animated, bytes)) => {
+                    if let Some(draft) = self.sticker_draft.as_mut() {
+                        draft.converting = false;
+                        draft.error = None;
+                        draft.created = Some(crate::model::CreatedSticker {
+                            path,
+                            animated,
+                            bytes,
+                            added_to_whatsapp: false,
+                        });
+                    }
+                }
+                Err(error) => {
+                    if let Some(draft) = self.sticker_draft.as_mut() {
+                        draft.converting = false;
+                        draft.error = Some(error);
+                    } else {
+                        self.toast_error(error);
+                    }
+                }
+            },
+            Event::StickerAddedToWhatsApp(path) => {
+                if let Some(draft) = self.sticker_draft.as_mut()
+                    && let Some(created) = draft.created.as_mut()
+                    && created.path == path
+                {
+                    created.added_to_whatsapp = true;
+                }
+            }
+            Event::StickerSyncing(syncing) => {
+                self.sticker_syncing = syncing;
             }
             Event::PicturePreviewReady { target, image } => {
                 // A stable attachment id and this account's drafts prevent a late
@@ -4993,29 +5081,63 @@ impl App {
                     url,
                     published_at: None,
                 };
-                if self.update.as_ref() != Some(&notice) {
-                    self.toast(format!("ZapFast {} is available", notice.version));
+                let changed = self.update.as_ref() != Some(&notice);
+                let dismissed = self.update_dismissed_version.as_deref()
+                    == Some(notice.version.as_str());
+                self.update = Some(notice.clone());
+                if changed {
+                    self.toast(format!("Nova versão do ZapFast Plus ({}) disponível", notice.version));
                 }
-                self.update = Some(notice);
+                if !dismissed && !self.show_update {
+                    self.show_update = true;
+                    self.inspect_update();
+                }
             }
             Event::UpdateSupport(result) => {
                 self.update_support = Some(result);
                 self.update_inspecting = false;
                 self.maybe_download_update();
             }
+            Event::UpdateDistroPlan(plan) => {
+                self.update_distro_plan = plan;
+            }
             Event::UpdateProgress { received, total } => {
                 self.update_download =
                     crate::updates::DownloadState::Downloading { received, total };
             }
             Event::UpdateDownloaded(result) => {
-                self.update_download = match result {
-                    Ok(prepared) => crate::updates::DownloadState::Ready(prepared),
-                    Err(error) => crate::updates::DownloadState::Failed(error),
-                };
+                match result {
+                    Ok(prepared) => {
+                        self.update_download = crate::updates::DownloadState::Ready(prepared);
+                        if self.update_auto_install {
+                            self.actions.push(Action::InstallUpdate);
+                        }
+                    }
+                    Err(error) => {
+                        self.update_auto_install = false;
+                        self.update_download = crate::updates::DownloadState::Failed(error);
+                    }
+                }
             }
+            Event::DistroUpdateDownloaded(result) => match result {
+                Ok(prepared) => {
+                    self.update_distro_prepared = Some(prepared);
+                    self.update_download = crate::updates::DownloadState::Idle;
+                    if self.update_auto_install {
+                        self.actions.push(Action::InstallUpdate);
+                    }
+                }
+                Err(error) => {
+                    self.update_auto_install = false;
+                    self.update_download = crate::updates::DownloadState::Failed(error);
+                }
+            },
             Event::UpdateInstalling(result) => match result {
                 Ok(()) => self.actions.push(Action::Quit),
-                Err(error) => self.update_download = crate::updates::DownloadState::Failed(error),
+                Err(error) => {
+                    self.update_auto_install = false;
+                    self.update_download = crate::updates::DownloadState::Failed(error);
+                }
             },
             Event::SendRefused {
                 chat,
@@ -7221,11 +7343,13 @@ impl App {
         if !matches!(
             self.update_download,
             crate::updates::DownloadState::Idle | crate::updates::DownloadState::Failed(_)
-        ) || !matches!(self.update_support, Some(Ok(_)))
-        {
+        ) {
             return;
         }
-        if let Some(release) = self.update.clone() {
+        let Some(release) = self.update.clone() else {
+            return;
+        };
+        if matches!(self.update_support, Some(Ok(_))) {
             self.update_download = crate::updates::DownloadState::Downloading {
                 received: 0,
                 total: 0,
@@ -7234,6 +7358,13 @@ impl App {
                 release,
                 source: crate::updates::Source::github(),
             });
+        } else if let Some(plan) = self.update_distro_plan.clone() {
+            self.update_download = crate::updates::DownloadState::Downloading {
+                received: 0,
+                total: 0,
+            };
+            self.backend
+                .send(Command::DownloadDistroUpdate { release, plan });
         }
     }
 
@@ -9451,6 +9582,51 @@ impl App {
             Action::PickStickerPicture => {
                 self.backend.send(Command::PickStickerPicture);
             }
+            Action::OpenStickerMaker => {
+                self.picker = None;
+                self.dialog = Some(Dialog::StickerMaker);
+            }
+            Action::PickStickerSource(kind) => {
+                self.backend.send(Command::PickStickerSource(kind));
+            }
+            Action::CreateSticker => {
+                let cmd = self.sticker_draft.as_mut().map(|draft| {
+                    draft.converting = true;
+                    draft.error = None;
+                    draft.created = None;
+                    Command::CreateSticker {
+                        source: draft.source.clone(),
+                        kind: draft.kind,
+                        crop: draft.crop,
+                        transparent: draft.transparent && draft.keep_transparent,
+                        trim_start: draft.trim_start,
+                        trim_duration: draft.trim_duration,
+                        emojis: crate::sticker_meta::clean_emojis(&draft.emojis),
+                    }
+                });
+                if let Some(cmd) = cmd {
+                    self.backend.send(cmd);
+                }
+            }
+            Action::AddCreatedStickerToWhatsApp(path) => {
+                self.backend
+                    .send(Command::AddCreatedStickerToWhatsApp(path));
+            }
+            Action::SendCreatedSticker(path) => {
+                if let Some(chat) = self.open_chat.clone() {
+                    self.flush_deferred_receipts(&chat);
+                    let quoting = self.reply_to.take();
+                    self.backend.send(Command::SendSticker {
+                        chat,
+                        path,
+                        quoting,
+                    });
+                    self.dialog = None;
+                }
+            }
+            Action::SyncStickers => {
+                self.backend.send(Command::SyncStickers);
+            }
             Action::MakeSticker { send } => {
                 if let Some(draft) = self.sticker_draft.take() {
                     let chat = if send { self.open_chat.clone() } else { None };
@@ -10193,8 +10369,24 @@ impl App {
                 self.show_update = self.update.is_some();
                 self.inspect_update();
             }
-            Action::CloseUpdate => self.show_update = false,
+            Action::CloseUpdate => {
+                self.show_update = false;
+                self.update_auto_install = false;
+                self.update_dismissed_version = self.update.as_ref().map(|r| r.version.clone());
+            }
             Action::DownloadUpdate => self.download_update(),
+            Action::DownloadAndInstallUpdate => {
+                self.update_auto_install = true;
+                if matches!(
+                    self.update_download,
+                    crate::updates::DownloadState::Ready(_)
+                ) || self.update_distro_prepared.is_some()
+                {
+                    self.actions.push(Action::InstallUpdate);
+                } else {
+                    self.download_update();
+                }
+            }
             Action::InstallUpdate => {
                 if matches!(
                     self.update_download,
@@ -10207,6 +10399,12 @@ impl App {
                         unreachable!()
                     };
                     self.backend.send(Command::InstallUpdate {
+                        prepared,
+                        arguments: self.update_arguments.clone(),
+                    });
+                } else if let Some(prepared) = self.update_distro_prepared.take() {
+                    self.update_download = crate::updates::DownloadState::Installing;
+                    self.backend.send(Command::InstallDistroUpdate {
                         prepared,
                         arguments: self.update_arguments.clone(),
                     });
@@ -19863,6 +20061,42 @@ mod tests {
     }
 
     #[test]
+    fn update_available_opens_modal_once_per_version_and_respects_dismiss() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        assert!(!app.show_update);
+        app.apply_backend_event(
+            Event::UpdateAvailable {
+                version: "0.23.0".into(),
+                url: "https://github.com/lucasapolinarioo/zapfast-plus/releases/tag/v0.23.0".into(),
+            },
+            true,
+        );
+        assert!(app.show_update);
+        app.apply(Action::CloseUpdate, &ctx);
+        assert!(!app.show_update);
+        assert_eq!(app.update_dismissed_version.as_deref(), Some("0.23.0"));
+        // Same release does not re-open once dismissed.
+        app.apply_backend_event(
+            Event::UpdateAvailable {
+                version: "0.23.0".into(),
+                url: "https://github.com/lucasapolinarioo/zapfast-plus/releases/tag/v0.23.0".into(),
+            },
+            true,
+        );
+        assert!(!app.show_update);
+        // A newer release opens the modal again.
+        app.apply_backend_event(
+            Event::UpdateAvailable {
+                version: "0.24.0".into(),
+                url: "https://github.com/lucasapolinarioo/zapfast-plus/releases/tag/v0.24.0".into(),
+            },
+            true,
+        );
+        assert!(app.show_update);
+    }
+
+    #[test]
     fn a_closed_window_does_not_read_new_messages_in_the_last_chat() {
         let mut app = app();
         let mut chat = Chat::new("peer@s.whatsapp.net".into(), "Peer".into());
@@ -24079,12 +24313,20 @@ mod tests {
                     _ => {
                         app.sticker_draft = Some(crate::model::StickerDraft {
                             source: PathBuf::from("synthetic-sticker.png"),
+                            preview: PathBuf::from("synthetic-sticker.png"),
+                            kind: crate::model::StickerSourceKind::Static,
                             width: 1,
                             height: 1,
+                            duration_secs: None,
+                            trim_start: 0.0,
+                            trim_duration: 5.0,
                             transparent: false,
                             crop: crate::model::StickerCrop::centered(1, 1),
                             keep_transparent: false,
                             emojis: String::new(),
+                            converting: false,
+                            error: None,
+                            created: None,
                         });
                         Action::MakeSticker { send: true }
                     }

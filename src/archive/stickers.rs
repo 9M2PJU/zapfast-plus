@@ -163,6 +163,16 @@ impl Archive {
         )?;
         Ok(())
     }
+
+    /// Clears temporary "gone from CDN" cooldown markers so a manual sticker
+    /// sync retries every missing favorite immediately.
+    pub fn clear_gone_favorite_stickers(&self) -> Result<()> {
+        self.connection.execute(
+            "DELETE FROM meta WHERE key LIKE 'favorite_sticker_gone:%'",
+            [],
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -10452,8 +10452,8 @@ fn frame_size(
     fit_picture(w, h, max_width, max_height)
 }
 
-fn sticker_should_animate(view_animate: bool, has_sticker_audio: bool, hovered: bool) -> bool {
-    view_animate && (has_sticker_audio || hovered)
+fn sticker_should_animate(view_animate: bool, _has_sticker_audio: bool, _hovered: bool) -> bool {
+    view_animate
 }
 
 /// Draws an image or sticker, using its preview until downloaded. Returns its width.
@@ -10493,8 +10493,9 @@ fn picture(
             let (rect, response) = ui.allocate_exact_size(size, sense);
             let mut unreadable = false;
             if ui.is_rect_visible(rect) {
-                // Audio stickers animate continuously by default in the chat;
-                // sound playback stays muted until the user clicks the sticker.
+                // Every animated sticker (regular and audio) runs continuously
+                // in the chat while the window is active; audio stickers keep
+                // their sound muted until clicked.
                 match animation::frame(
                     ui,
                     path,
@@ -14246,12 +14247,13 @@ mod reaction_tests {
     }
 
     #[test]
-    fn audio_stickers_animate_by_default_without_hover() {
+    fn animated_stickers_animate_by_default_without_hover() {
         assert!(sticker_should_animate(true, true, false));
         assert!(sticker_should_animate(true, true, true));
-        assert!(!sticker_should_animate(false, true, false));
-        assert!(!sticker_should_animate(true, false, false));
+        assert!(sticker_should_animate(true, false, false));
         assert!(sticker_should_animate(true, false, true));
+        assert!(!sticker_should_animate(false, true, false));
+        assert!(!sticker_should_animate(false, false, true));
     }
 }
 

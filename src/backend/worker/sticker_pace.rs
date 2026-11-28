@@ -69,6 +69,13 @@ impl Pace {
     pub(super) fn is_empty(&self) -> bool {
         self.queue.is_empty()
     }
+
+    /// Clears any backoff pause so an explicit user-triggered sticker sync can
+    /// start downloading immediately.
+    pub(super) fn clear_pause(&mut self) {
+        self.until = None;
+        self.pause = Duration::ZERO;
+    }
 }
 
 /// Whether a download error is the server's rate limit.

@@ -26,6 +26,22 @@ const SATURATION: f32 = 1.3;
 /// A paint callback that frosts `rect`, the bottom `fade` points easing from
 /// blurred to sharp.
 pub fn shape(rect: egui::Rect, fade: f32) -> egui::Shape {
+    shape_with(rect, DOWNSCALE, PASSES, fade, SATURATION)
+}
+
+/// A stronger fullscreen blur callback for modal backdrops (such as the update
+/// modal), blurring everything already drawn beneath `rect`.
+pub fn backdrop(rect: egui::Rect) -> egui::Shape {
+    shape_with(rect, 4, 3, 0.0, 1.05)
+}
+
+fn shape_with(
+    rect: egui::Rect,
+    downscale: i32,
+    passes: usize,
+    fade: f32,
+    saturation: f32,
+) -> egui::Shape {
     egui::Shape::Callback(egui::PaintCallback {
         rect,
         callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
@@ -40,7 +56,7 @@ pub fn shape(rect: egui::Rect, fade: f32) -> egui::Shape {
             }
             if let Some((_, Some(glass))) = glass.as_mut() {
                 // SAFETY: as above.
-                unsafe { glass.frost(gl, &info, fade) };
+                unsafe { glass.frost(gl, &info, downscale, passes, fade, saturation) };
             }
         })),
     })
@@ -139,7 +155,15 @@ impl Glass {
     }
 
     /// Blurs the region of the bound framebuffer under `info`'s rectangle.
-    unsafe fn frost(&mut self, gl: &glow::Context, info: &egui::PaintCallbackInfo, fade: i32) {
+    unsafe fn frost(
+        &mut self,
+        gl: &glow::Context,
+        info: &egui::PaintCallbackInfo,
+        downscale: i32,
+        passes: usize,
+        fade: i32,
+        saturation: f32,
+    ) {
         let region = info.viewport_in_pixels();
         let clip = info.clip_rect_in_pixels();
         let (x, y, w, h) = (
@@ -151,7 +175,8 @@ impl Glass {
         if w <= 0 || h <= 0 {
             return;
         }
-        let small = ((w / DOWNSCALE).max(1), (h / DOWNSCALE).max(1));
+        let downscale = downscale.max(1);
+        let small = ((w / downscale).max(1), (h / downscale).max(1));
         unsafe {
             let screen = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
             self.sharp.resize(gl, (w, h));
@@ -183,7 +208,7 @@ impl Glass {
             gl.uniform_1_i32(gl.get_uniform_location(self.blur, "u_texture").as_ref(), 0);
             let step = gl.get_uniform_location(self.blur, "u_step");
             gl.viewport(0, 0, small.0, small.1);
-            for _ in 0..PASSES {
+            for _ in 0..passes.max(1) {
                 for (from, to, direction) in [(0, 1, (1.0, 0.0)), (1, 0, (0.0, 1.0))] {
                     gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.small[to].framebuffer));
                     gl.bind_texture(glow::TEXTURE_2D, Some(self.small[from].texture));
@@ -214,7 +239,7 @@ impl Glass {
             gl.uniform_1_i32(uniform("u_sharp").as_ref(), 0);
             gl.uniform_1_i32(uniform("u_blur").as_ref(), 1);
             gl.uniform_1_f32(uniform("u_fade").as_ref(), fade as f32 / h as f32);
-            gl.uniform_1_f32(uniform("u_saturation").as_ref(), SATURATION);
+            gl.uniform_1_f32(uniform("u_saturation").as_ref(), saturation);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.active_texture(glow::TEXTURE0);

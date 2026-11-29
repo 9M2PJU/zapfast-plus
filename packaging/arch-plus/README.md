@@ -51,7 +51,7 @@ cp packaging/arch-plus/zapfast-plus/{PKGBUILD,zapfast-plus.install,.SRCINFO} \
   zapfast-plus/
 cd zapfast-plus
 git add PKGBUILD zapfast-plus.install .SRCINFO
-git commit -m "zapfast-plus 0.23.0-1"
+git commit -m "zapfast-plus 0.23.2-1"
 git push
 ```
 
